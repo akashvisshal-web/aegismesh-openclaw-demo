@@ -146,8 +146,14 @@ services:
       http_proxy: "http://127.0.0.1:15041"
       HTTPS_PROXY: "http://127.0.0.1:15041"
       https_proxy: "http://127.0.0.1:15041"
-      NO_PROXY: "localhost,127.0.0.1,control-plane,opa,spire-agent,semantic-firewall"
-      no_proxy: "localhost,127.0.0.1,control-plane,opa,spire-agent,semantic-firewall"
+      # NO_PROXY: bypass the proxy's own intercept for infrastructure
+      # traffic. Must include the core EC2's IP — without it, the
+      # proxy's own CP/OPA/Tier 2 calls loop back through itself and
+      # capability_gate denies (the agent's endpoints_allowed doesn't
+      # cover the platform). Also covers the /16 VPC subnet so any
+      # other infra IP in the same VPC works without re-config.
+      NO_PROXY: "localhost,127.0.0.1,${AEGIS_CORE_HOST:-control-plane},172.31.0.0/16,control-plane,opa,spire-agent,semantic-firewall"
+      no_proxy: "localhost,127.0.0.1,${AEGIS_CORE_HOST:-control-plane},172.31.0.0/16,control-plane,opa,spire-agent,semantic-firewall"
 
       # ─ Ledger correlation tag ──────────────────────────────────
       AEGIS_LEDGER_TENANT: "openclaw_demo"
