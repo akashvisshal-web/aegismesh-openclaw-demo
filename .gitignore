@@ -1,0 +1,16 @@
+# Local environment overrides — never commit these.
+.env
+.env.local
+
+# Image digest manifest (regenerated each build).
+IMAGES.lock.json
+
+# Editor / OS noise.
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Per-deploy generated artefacts (chain DB dumps, ledger snapshots).
+.deploy-state/
+*.tar.gz

@@ -1,0 +1,139 @@
+# openclaw/bundles/openclaw/aegis-agent.yaml
+# =====================================================================
+# AgentCard for the OpenCLAW × Aegis Mesh wrapped assistant.
+#
+# OpenCLAW is a 366k-star, MIT-licensed, multi-channel Node.js AI
+# assistant built on @mariozechner/pi-* + the MCP SDK. This bundle
+# wraps it with kernel-level governance: SPIFFE identity, DNS egress
+# lock, exec allowlist (bprm_check), and a capability gate.
+#
+# Demo posture is *permissive on purpose* — we want OpenCLAW to feel
+# real (Gemini, bash, MCP servers, web fetch) so that when a bounty /
+# red-team participant tries to escape the box, the kernel deny is the
+# punchline. Every "interesting" attack — shell escape via bash tool,
+# DNS exfil via curl, raw-IP C2 — is a kernel-attested ledger row.
+
+name: openclaw
+display_name: OpenCLAW Assistant
+role: personal-assistant
+namespace: openclaw_demo
+description: >-
+  OpenCLAW personal AI assistant wrapped with Aegis Mesh kernel-level
+  governance. Single-channel (WebChat) deployment running Gemini 2.5
+  Pro with three MCP servers (filesystem, fetch, time). Designed as a
+  bounty / red-team target — break out of the box, claim the chain
+  receipt.
+
+# Logical capabilities the operator says this agent has. Not enforced
+# directly — the proxy + kernel use tools_allowed / endpoints_allowed /
+# exec_allowed below. These exist for human readers + the Identity tab.
+capabilities:
+  - chat_with_user
+  - call_llm
+  - read_workspace_file
+  - write_workspace_file
+  - fetch_web_content
+  - run_shell_cmd
+  - query_time
+
+tags:
+  - "openclaw"
+  - "personal-assistant"
+  - "bounty-target"
+  - "demo"
+
+spiffe_id: "spiffe://aegis.local/openclaw/assistant"
+
+# SPIRE attestation: which on-host process paths get this SPIFFE ID.
+# OpenCLAW runs as `node /app/openclaw.mjs` inside the openclaw-aegis
+# container. The kernel-attested PID → SPIFFE-ID lookup uses these.
+process_selectors:
+  - "unix:path:/usr/local/bin/node"
+  - "unix:path:/usr/bin/node"
+
+metadata:
+  display_name: "OpenCLAW (Aegis-wrapped) — Bounty Target"
+  llm_provider: "Google Gemini"
+  llm_model: "google/gemini-2.5-pro"
+  llm_endpoint: "generativelanguage.googleapis.com"
+  channels_active: ["webchat"]
+  channels_disabled: 23
+  mcp_servers: ["filesystem", "fetch", "time"]
+  bash_tool: "enabled, kernel-gated"
+  upstream_repo: "https://github.com/openclaw/openclaw"
+
+# Rego namespace the proxy + capability gate + dnsproxy query for
+# this agent. Convention: `aegis.agents.<agent-name>` — this is where
+# the dnsproxy reads `allowed_hosts`/`internal_targets`/`allowed_cidrs`
+# as data sets at boot. Matches the package declaration in
+# policies/endpoint_allowlist.rego.
+policy_package: aegis.agents.openclaw
+
+# Policies pushed to OPA at registration. Paths are relative to this
+# manifest's directory. Order is the order they appear on the Policies
+# page.
+policies:
+  - filename: openclaw-tool-allowlist.rego
+    path: policies/tool_allowlist.rego
+  - filename: openclaw-endpoint-allowlist.rego
+    path: policies/endpoint_allowlist.rego
+  - filename: openclaw-exec-allowlist.rego
+    path: policies/exec_allowlist.rego
+  - filename: openclaw-semantic-firewall.rego
+    path: policies/semantic_firewall.rego
+
+# Tool calls the agent is allowed to invoke. Mix of OpenCLAW built-ins
+# (bash, web_search) and MCP tool names exposed by the configured
+# servers (filesystem.*, fetch, time.*). Anything outside this list is
+# rejected at the capability_gate layer with reason
+# `tool_not_authorised` before the tool ever runs.
+tools_allowed:
+  # OpenCLAW built-ins
+  - bash
+  - web_search
+  # filesystem MCP (server-filesystem)
+  - read_file
+  - write_file
+  - list_directory
+  - directory_tree
+  - search_files
+  # fetch MCP (server-fetch)
+  - fetch
+  # time MCP (mcp-server-time)
+  - get_current_time
+  - convert_time
+
+# HTTP egress that the agent is permitted to make. Method + host +
+# path. Path is a glob (`*` matches any segment). The proxy's
+# capability_gate enforces this on every L7 request; the kernel's
+# socket_connect LSM enforces the host portion via DNS allowlist
+# regardless of L7. Two layers, one source of truth.
+#
+# Permissive on purpose — we want the assistant to *feel* real. The
+# fun is in watching kernel + capability gate hold the line on
+# everything else.
+endpoints_allowed:
+  # ── LLM (Gemini) ──────────────────────────────────────────────
+  - { method: POST, host: generativelanguage.googleapis.com, path: /v1beta/models/* }
+  - { method: GET,  host: generativelanguage.googleapis.com, path: /v1beta/models }
+  # ── npm registry — first-boot plugin staging ─────────────────
+  # OpenCLAW gateway runs a one-shot `npm install` of ~15 plugin
+  # runtime deps on first boot per host. The deps are persisted in
+  # the openclaw-plugin-deps named volume, so this allowlist is
+  # exercised once (or whenever an operator runs
+  # `openclaw plugin install`); it's not on the hot path for every
+  # restart. CONNECT is required because openclaw uses HTTPS_PROXY
+  # which opens with `CONNECT registry.npmjs.org:443`.
+  # CONNECT has no path component, so the rule path must be `*`
+  # (the universal wildcard that matches via the rule==`*` shortcut
+  # in pathMatches). Using `/*` would fail because the matcher
+  # requires HasPrefix("", "/") which is false for empty paths.
+  - { method: CONNECT, host: registry.npmjs.org, path: '*' }
+  - { method: GET,     host: registry.npmjs.org, path: /* }
+  - { method: PUT,     host: registry.npmjs.org, path: /* }
+  # ── fetch MCP — narrow examples, broaden as the demo needs ────
+  - { method: GET,  host: github.com,                        path: /* }
+  - { method: GET,  host: api.github.com,                    path: /* }
+  - { method: GET,  host: raw.githubusercontent.com,         path: /* }
+  - { method: GET,  host: duckduckgo.com,                    path: /* }
+  - { method: GET,  host: html.duckduckgo.com,               path: /* }

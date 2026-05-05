@@ -1,0 +1,72 @@
+{
+  "$schema": "https://openclaw.dev/schema/latest.json",
+
+  "update": {
+    "checkOnStart": false,
+    "auto": {
+      "enabled": false
+    }
+  },
+
+  "gateway": {
+    "mode": "local",
+    "port": 18789,
+    "bind": "lan",
+    "auth": {
+      "mode": "token"
+    },
+    "tls": {
+      "enabled": false
+    },
+    "controlUi": {
+      "enabled": true
+    }
+  },
+
+  "agents": {
+    "defaults": {
+      "model": {
+        "primary": "google/gemini-2.5-pro"
+      },
+      "workspace": "/workspace"
+    },
+    "list": [
+      {
+        "id": "default",
+        "default": true,
+        "name": "OpenCLAW Assistant"
+      }
+    ]
+  },
+
+  "mcp": {
+    "servers": {
+      "filesystem": {
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+      },
+      "fetch": {
+        "command": "python3",
+        "args": ["-m", "mcp_server_fetch"]
+      },
+      "time": {
+        "command": "python3",
+        "args": ["-m", "mcp_server_time"]
+      }
+    },
+    "sessionIdleTtlMs": 600000
+  },
+
+  "tools": {
+    "exec": {
+      "security": "allowlist",
+      "ask": "always"
+    }
+  },
+
+  "discovery": {
+    "mdns": {
+      "mode": "off"
+    }
+  }
+}
