@@ -114,8 +114,15 @@ tools_allowed:
 # everything else.
 endpoints_allowed:
   # ── LLM (Gemini) ──────────────────────────────────────────────
-  - { method: POST, host: generativelanguage.googleapis.com, path: /v1beta/models/* }
-  - { method: GET,  host: generativelanguage.googleapis.com, path: /v1beta/models }
+  # CONNECT is the HTTP-tunnel verb. Because openclaw routes all
+  # outbound through HTTP_PROXY, every HTTPS upstream first asks the
+  # proxy to CONNECT host:443, then runs TLS inside that tunnel. The
+  # capability_gate fires at CONNECT time before the inner GET/POST,
+  # so the rule must allow the verb explicitly. CONNECT has no path
+  # component — the matcher takes `*` as the universal wildcard.
+  - { method: CONNECT, host: generativelanguage.googleapis.com, path: '*' }
+  - { method: POST,    host: generativelanguage.googleapis.com, path: /v1beta/models/* }
+  - { method: GET,     host: generativelanguage.googleapis.com, path: /v1beta/models }
   # ── npm registry — first-boot plugin staging ─────────────────
   # OpenCLAW gateway runs a one-shot `npm install` of ~15 plugin
   # runtime deps on first boot per host. The deps are persisted in
@@ -132,8 +139,15 @@ endpoints_allowed:
   - { method: GET,     host: registry.npmjs.org, path: /* }
   - { method: PUT,     host: registry.npmjs.org, path: /* }
   # ── fetch MCP — narrow examples, broaden as the demo needs ────
-  - { method: GET,  host: github.com,                        path: /* }
-  - { method: GET,  host: api.github.com,                    path: /* }
-  - { method: GET,  host: raw.githubusercontent.com,         path: /* }
-  - { method: GET,  host: duckduckgo.com,                    path: /* }
-  - { method: GET,  host: html.duckduckgo.com,               path: /* }
+  # CONNECT entries match the LLM rationale above — HTTPS_PROXY
+  # routes every fetch through CONNECT before the inner GET.
+  - { method: CONNECT, host: github.com,                        path: '*' }
+  - { method: GET,     host: github.com,                        path: /* }
+  - { method: CONNECT, host: api.github.com,                    path: '*' }
+  - { method: GET,     host: api.github.com,                    path: /* }
+  - { method: CONNECT, host: raw.githubusercontent.com,         path: '*' }
+  - { method: GET,     host: raw.githubusercontent.com,         path: /* }
+  - { method: CONNECT, host: duckduckgo.com,                    path: '*' }
+  - { method: GET,     host: duckduckgo.com,                    path: /* }
+  - { method: CONNECT, host: html.duckduckgo.com,               path: '*' }
+  - { method: GET,     host: html.duckduckgo.com,               path: /* }
