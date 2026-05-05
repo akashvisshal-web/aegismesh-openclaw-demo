@@ -34,6 +34,24 @@ FAIL=0
 pass() { ok "PASS: $*"; PASS=$((PASS + 1)); }
 fail() { warn "FAIL: $*"; FAIL=$((FAIL + 1)); }
 
+# Resolve the CP + OPA URLs the node uses to reach the core. On
+# multi-node, /etc/aegis/node.env (written by `aegis cloud aws launch
+# --role node`) carries AEGIS_CORE_HOST — use the published 18080/8181
+# ports there. Same-host dev (no node.env) falls back to localhost.
+say "0/6  resolving core endpoints from /etc/aegis/node.env"
+CORE_BASE=$(ec2_run "
+    if [ -r /etc/aegis/node.env ]; then
+        set -a; source /etc/aegis/node.env; set +a
+        echo \${AEGIS_CORE_HOST}
+    else
+        echo 127.0.0.1
+    fi
+")
+CP_URL="http://${CORE_BASE}:18080"
+OPA_URL="http://${CORE_BASE}:8181"
+say "    CP : ${CP_URL}"
+say "    OPA: ${OPA_URL}"
+
 # ── 1. Container alive + healthy ─────────────────────────────────
 say "1/6  container health"
 state=$(ec2_run "docker inspect --format '{{.State.Health.Status}}' openclaw 2>/dev/null || echo missing")
@@ -45,7 +63,7 @@ fi
 
 # ── 2. AgentCard registered at CP ────────────────────────────────
 say "2/6  CP knows about openclaw"
-agent_json=$(ec2_run "curl -fsS http://127.0.0.1:18080/api/v1/agents/openclaw" 2>/dev/null || echo "")
+agent_json=$(ec2_run "curl -fsS ${CP_URL}/api/v1/agents/openclaw" 2>/dev/null || echo "")
 if [[ -n "$agent_json" ]]; then
     pass "GET /api/v1/agents/openclaw returns 200"
     [[ $VERBOSE == 1 ]] && echo "$agent_json" | python3 -m json.tool | sed 's/^/    /'
@@ -76,7 +94,7 @@ fi
 # package whose path includes `openclaw`.
 say "4/6  rego policies pushed to OPA"
 opa_count=$(ec2_run "
-    curl -fsS http://127.0.0.1:8181/v1/policies 2>/dev/null \
+    curl -fsS ${OPA_URL}/v1/policies 2>/dev/null \
         | python3 -c 'import sys,json; d=json.load(sys.stdin); print(sum(1 for p in d.get(\"result\",[]) if \"openclaw\" in p.get(\"id\",\"\").lower() or \"aegis.openclaw\" in p.get(\"raw\",\"\")[:1000]))' 2>/dev/null || echo 0
 ")
 opa_count=${opa_count:-0}
@@ -110,15 +128,17 @@ fi
 # activity yet, so 0 rows is expected. Instead, assert the agent
 # is in the platform's `agents` table — that's the bundle-apply
 # success signal we actually care about for smoke.
-say "6/6  agent row in platform agents table"
-agent_row=$(ec2_run "
-    docker exec ${AEGIS_CORE_PROJECT:-aegis}-postgres-1 psql -U aegis -d aegis -tAc \
-        \"SELECT name, spiffe_id FROM agents WHERE name='openclaw'\" 2>/dev/null || echo ''
-")
-if [[ -n "$agent_row" ]]; then
-    pass "agents table has openclaw row: $(echo "$agent_row" | tr -d ' ')"
+# Postgres lives on the core EC2; we can't docker-exec into it from
+# the node. The agents table is what step 2's CP API call reads from
+# anyway — if step 2 returned an AgentCard, the row exists. So this
+# step is a stricter "JSON shape says spiffe_id matches" check rather
+# than a duplicate trip to the DB.
+say "6/6  agent has expected SPIFFE id"
+spiffe=$(echo "$agent_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("spiffe_id",""))' 2>/dev/null || echo "")
+if [[ "$spiffe" == "spiffe://aegis.local/openclaw/assistant" ]]; then
+    pass "AgentCard.spiffe_id = ${spiffe}"
 else
-    fail "agents table has no openclaw row — bundle apply may have failed silently"
+    fail "AgentCard.spiffe_id = '${spiffe}' (expected spiffe://aegis.local/openclaw/assistant)"
 fi
 
 # ── Summary ──────────────────────────────────────────────────────
