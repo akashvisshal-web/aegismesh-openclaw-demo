@@ -8,14 +8,20 @@
 #   1. Pre-flight: validate env, verify ECR has the openclaw-aegis
 #      image (Phase 8 must have shipped it), confirm the platform
 #      compose project is up + healthy on EC2.
-#   2. Sync: rsync bundles/ + config/ + docker-compose.aegis.yml to
-#      EC2:~/openclaw/.
+#   2. Sync: git clone-or-pull the openclaw repo on EC2 (no rsync /
+#      scp — the repo is the single source of truth, EC2 just
+#      tracks origin/main).
 #   3. Login: ECR docker-login on EC2.
 #   4. Up: docker compose up -d openclaw.
 #   5. Health: wait for the in-container healthcheck to pass.
 #   6. Register: aegis bundle apply (POST AgentCard + rego to CP).
 #   7. Verify: GET /api/v1/agents/openclaw on the CP, confirm the
 #      response matches our AgentCard.
+#
+# Secrets: this script does NOT scp .env. The operator drops a host
+# secrets file at /etc/aegis/openclaw.env (mode 0640 root:ubuntu)
+# once during host provisioning — it persists across deploys and
+# never leaves the host. Compose reads it via `set -a; source ...`.
 #
 # Run from the openclaw folder root:
 #     ./deploy/deploy.sh
@@ -30,13 +36,18 @@
 
 source "$(dirname "$0")/../scripts/_lib.sh"
 load_env
+# GEMINI_API_KEY is no longer required on the operator's Mac — it's
+# read from /etc/aegis/openclaw.env on the EC2 by docker compose at
+# `up` time. Keeping the name as a documented env on the EC2.
 require_env AWS_REGION AWS_ACCOUNT AEGIS_TAG OPENCLAW_AEGIS_TAG \
-            EC2_HOST EC2_SSH_USER EC2_SSH_KEY GEMINI_API_KEY
+            EC2_HOST EC2_SSH_USER EC2_SSH_KEY \
+            OPENCLAW_REPO OPENCLAW_BRANCH OPENCLAW_CLONE_URL
 derive_ecr_registry
 
 REMOTE_DIR="${REMOTE_DIR:-/home/${EC2_SSH_USER}/openclaw}"
 PLATFORM_PROJECT="${AEGIS_CORE_PROJECT:-aegis}"
 CP_URL_REMOTE="http://127.0.0.1:18080"   # CP HTTP admin from EC2 localhost
+HOST_ENV_FILE="/etc/aegis/openclaw.env"  # operator-dropped secrets
 
 # ── 1. Pre-flight ────────────────────────────────────────────────
 say "1/7  pre-flight"
@@ -79,34 +90,42 @@ if [[ -n "$unhealthy" ]]; then
     warn "continuing — services may still be starting"
 fi
 
-# ── 2. Sync ──────────────────────────────────────────────────────
-say "2/7  rsync bundle + config + compose to ${EC2_HOST}:${REMOTE_DIR}"
-ec2_run "mkdir -p ${REMOTE_DIR}/{bundles,config,deploy}"
+# ── 2. Sync (git pull, not rsync) ────────────────────────────────
+# Single source of truth is the openclaw GitHub repo. Operator commits
+# locally → pushes → EC2 pulls. No rsync, no scp, no drift.
+say "2/7  git clone-or-pull ${OPENCLAW_REPO}@${OPENCLAW_BRANCH} → ${EC2_HOST}:${REMOTE_DIR}"
+ec2_run "
+    set -e
+    if [ -d '${REMOTE_DIR}/.git' ] && git -C '${REMOTE_DIR}' rev-parse --git-dir >/dev/null 2>&1; then
+        echo '  [openclaw] repo present; fetching ${OPENCLAW_BRANCH}'
+        git -C '${REMOTE_DIR}' fetch --quiet origin '${OPENCLAW_BRANCH}'
+        git -C '${REMOTE_DIR}' checkout --quiet '${OPENCLAW_BRANCH}'
+        git -C '${REMOTE_DIR}' pull --quiet --ff-only
+    else
+        echo '  [openclaw] cloning ${OPENCLAW_REPO}@${OPENCLAW_BRANCH}'
+        rm -rf '${REMOTE_DIR}'  # clear any half-rsync'd remnant from a prior deploy.sh run
+        git clone --quiet --branch '${OPENCLAW_BRANCH}' '${OPENCLAW_CLONE_URL}' '${REMOTE_DIR}'
+    fi
+    git -C '${REMOTE_DIR}' rev-parse --short HEAD
+"
+ok "repo synced via git"
 
-# Resolve EC2_SSH_KEY for rsync (expand leading ~).
-ssh_key="${EC2_SSH_KEY/#\~/$HOME}"
-rsync_ssh="ssh -i ${ssh_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
-
-rsync -az --delete \
-    -e "${rsync_ssh}" \
-    "${PROJECT_ROOT}/bundles/openclaw/" \
-    "${EC2_SSH_USER}@${EC2_HOST}:${REMOTE_DIR}/bundles/openclaw/"
-
-# Config goes under config/ — explicit destination so the relative
-# path in docker-compose.yml (`./config/openclaw.json`) resolves to a
-# real file (not a docker-auto-created empty directory).
-rsync -az \
-    -e "${rsync_ssh}" \
-    "${PROJECT_ROOT}/config/openclaw.json" \
-    "${EC2_SSH_USER}@${EC2_HOST}:${REMOTE_DIR}/config/openclaw.json"
-
-rsync -az \
-    -e "${rsync_ssh}" \
-    "${PROJECT_ROOT}/docker-compose.aegis.yml" \
-    "${PROJECT_ROOT}/.env" \
-    "${EC2_SSH_USER}@${EC2_HOST}:${REMOTE_DIR}/"
-
-ok "files synced"
+# Secrets: operator-dropped, host-local. Fail fast if missing so we
+# don't bring up openclaw with an empty GEMINI_API_KEY (which would
+# silently fall through to mock-LLM-only mode).
+say "    checking ${HOST_ENV_FILE} (operator-dropped secrets)"
+ec2_run "
+    if [ ! -r '${HOST_ENV_FILE}' ]; then
+        echo 'ERROR: ${HOST_ENV_FILE} missing or unreadable.' >&2
+        echo 'Drop it once during host provisioning. Required keys:' >&2
+        echo '  GEMINI_API_KEY=...' >&2
+        echo '  AEGIS_TAG=...' >&2
+        echo '  OPENCLAW_AEGIS_TAG=...' >&2
+        echo 'Recommended: sudo install -m 0640 -o root -g ubuntu /dev/stdin ${HOST_ENV_FILE} <<EOF' >&2
+        exit 1
+    fi
+"
+ok "${HOST_ENV_FILE} present on host"
 
 # ── 3. ECR login on EC2 ──────────────────────────────────────────
 say "3/7  ECR docker login on ${EC2_HOST}"
@@ -119,9 +138,13 @@ ok "EC2 docker login OK"
 
 # ── 4. Bring up openclaw ─────────────────────────────────────────
 say "4/7  docker compose up -d openclaw"
+# Secrets come from /etc/aegis/openclaw.env (operator-dropped, mode
+# 0640 root:ubuntu). Compose reads it via `set -a; source ...` so
+# every key in the file becomes an env var visible to the substitution
+# pass that resolves ${GEMINI_API_KEY} etc. inside the compose YAML.
 ec2_run "
     cd ${REMOTE_DIR}
-    set -a; source .env; set +a
+    set -a; source ${HOST_ENV_FILE}; set +a
     AEGIS_CORE_PROJECT=${PLATFORM_PROJECT} \
     docker compose -f docker-compose.aegis.yml -p openclaw up -d openclaw
 "
