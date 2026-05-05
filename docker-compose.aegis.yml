@@ -94,8 +94,12 @@ services:
       AEGIS_AGENT_DISPLAY: "OpenCLAW Assistant"
       AEGIS_AGENT_ROLE: "personal-assistant"
       AEGIS_AGENT_SPIFFE_ID: "spiffe://aegis.local/openclaw/assistant"
-      AEGIS_CP_URL: "http://control-plane:8080"
-      AEGIS_CONTROL_PLANE: "control-plane:50051"
+      # Cross-host: openclaw runs on its own EC2; the platform (CP, OPA,
+      # semantic-firewall) lives on a separate core EC2. ${AEGIS_CORE_HOST}
+      # comes from /etc/aegis/node.env (written by `aegis cloud aws launch
+      # --role node`). The CP exposes 18080 (HTTP) and 50051 (gRPC) cross-host.
+      AEGIS_CP_URL: "http://${AEGIS_CORE_HOST:-control-plane}:${AEGIS_CP_HTTP_PORT:-18080}"
+      AEGIS_CONTROL_PLANE: "${AEGIS_CORE_HOST:-control-plane}:${AEGIS_CP_GRPC_PORT:-50051}"
       AEGIS_ENFORCER_ADMIN_SOCKET: "/run/aegis-enforcer/admin.sock"
       AEGIS_ENROLL_ENFORCER: "true"
       AEGIS_EXEC_ID: "openclaw-local"
@@ -120,14 +124,17 @@ services:
       # semantic-firewall service (resolved by name on aegis-full).
       AEGIS_FIREWALL_ENABLED: "true"
       AEGIS_FIREWALL_HOSTS: "generativelanguage.googleapis.com"
-      AEGIS_FIREWALL_TIER2_URL: "http://semantic-firewall:8088"
+      # Tier 2 lives on the core EC2 — port 8088 is not currently exposed
+      # cross-host, so this URL will fail to dial. fail_closed=false means
+      # Tier 1 (in-process Go regex) still runs and traffic isn't blocked.
+      AEGIS_FIREWALL_TIER2_URL: "http://${AEGIS_CORE_HOST:-semantic-firewall}:${AEGIS_TIER2_PORT:-8088}"
       AEGIS_FIREWALL_MODE: "enforce"
       AEGIS_FIREWALL_FAIL_CLOSED: "false"
-      AEGIS_FIREWALL_CP_URL: "http://control-plane:8080"
+      AEGIS_FIREWALL_CP_URL: "http://${AEGIS_CORE_HOST:-control-plane}:${AEGIS_CP_HTTP_PORT:-18080}"
 
       # ─ Capability gate (URL+method ACL from AgentCard) ─────────
       AEGIS_CAPABILITY_ENABLED: "true"
-      AEGIS_OPA_ADDRESS: "opa:8181"
+      AEGIS_OPA_ADDRESS: "${AEGIS_CORE_HOST:-opa}:${AEGIS_OPA_PORT:-8181}"
       AEGIS_PROXY_UID: "1337"
       AEGIS_PROXY_HTTP_URL: "http://127.0.0.1:15041"
       AEGIS_PROXY_ADMIN_URL: "http://127.0.0.1:15040"
