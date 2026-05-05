@@ -201,14 +201,20 @@ say "6/7  aegis bundle apply — register AgentCard + rego with CP"
 # Use the resolved CP URL — same-host falls back to docker DNS via
 # the aegis-full network; multi-node hits the core's private IP +
 # published 18080 as resolved at the top of this script.
+# The aegis CLI reads AEGIS_CP_HTTP (not AEGIS_CP_URL) per
+# cmd/aegis/bundle.go:139, with --control-plane as explicit override.
+# Pass both: the env var so any other code path that reads it sees the
+# right value, and the flag so this exact command can't be silently
+# undone by a different default.
 ec2_run "
     docker run --rm \
         --network ${PLATFORM_PROJECT_NETWORK:-aegis-full} \
         -v ${REMOTE_DIR}/bundles/openclaw:/etc/aegis/bundle:ro \
         -v /var/run/docker.sock:/var/run/docker.sock \
+        -e AEGIS_CP_HTTP=${CP_URL_REMOTE} \
         -e AEGIS_CP_URL=${CP_URL_REMOTE} \
         ${ECR_REGISTRY}/aegismesh/runner:${AEGIS_TAG} \
-        aegis bundle apply /etc/aegis/bundle/ 2>&1
+        aegis bundle apply --control-plane ${CP_URL_REMOTE} /etc/aegis/bundle/ 2>&1
 " | sed 's/^/    /'
 ok "bundle applied"
 
