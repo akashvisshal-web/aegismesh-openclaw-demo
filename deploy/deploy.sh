@@ -46,8 +46,24 @@ derive_ecr_registry
 
 REMOTE_DIR="${REMOTE_DIR:-/home/${EC2_SSH_USER}/openclaw}"
 PLATFORM_PROJECT="${AEGIS_CORE_PROJECT:-aegis}"
-CP_URL_REMOTE="http://127.0.0.1:18080"   # CP HTTP admin from EC2 localhost
 HOST_ENV_FILE="/etc/aegis/openclaw.env"  # operator-dropped secrets
+NODE_ENV_FILE="/etc/aegis/node.env"      # written by `aegis cloud aws launch --role node`
+
+# Resolve the CP HTTP base URL the EC2 uses to reach control-plane.
+# When this EC2 is a multi-node "openclaw" node, /etc/aegis/node.env
+# carries AEGIS_CORE_HOST=<private-ip-of-core> + AEGIS_CP_HTTP_PORT.
+# Same-host (combined-mode dev) leaves node.env absent and we fall
+# back to localhost:18080.
+say "0/7  resolving CP URL from ${NODE_ENV_FILE} on ${EC2_HOST}"
+CP_URL_REMOTE=$(ec2_run "
+    if [ -r ${NODE_ENV_FILE} ]; then
+        set -a; source ${NODE_ENV_FILE}; set +a
+        echo http://\${AEGIS_CORE_HOST}:\${AEGIS_CP_HTTP_PORT:-18080}
+    else
+        echo http://127.0.0.1:18080
+    fi
+")
+ok "CP URL: ${CP_URL_REMOTE}"
 
 # ── 1. Pre-flight ────────────────────────────────────────────────
 say "1/7  pre-flight"
@@ -182,12 +198,15 @@ say "6/7  aegis bundle apply — register AgentCard + rego with CP"
 # the `aegis spire register` step warns + skips — fine when mTLS
 # is OFF, but our agent has AEGIS_MTLS_ENABLED=true so we need
 # the entry actually created.
+# Use the resolved CP URL — same-host falls back to docker DNS via
+# the aegis-full network; multi-node hits the core's private IP +
+# published 18080 as resolved at the top of this script.
 ec2_run "
     docker run --rm \
         --network ${PLATFORM_PROJECT_NETWORK:-aegis-full} \
         -v ${REMOTE_DIR}/bundles/openclaw:/etc/aegis/bundle:ro \
         -v /var/run/docker.sock:/var/run/docker.sock \
-        -e AEGIS_CP_URL=http://control-plane:8080 \
+        -e AEGIS_CP_URL=${CP_URL_REMOTE} \
         ${ECR_REGISTRY}/aegismesh/runner:${AEGIS_TAG} \
         aegis bundle apply /etc/aegis/bundle/ 2>&1
 " | sed 's/^/    /'
