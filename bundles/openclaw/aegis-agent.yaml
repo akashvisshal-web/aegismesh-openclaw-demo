@@ -54,7 +54,7 @@ process_selectors:
 metadata:
   display_name: "OpenCLAW (Aegis-wrapped) — Bounty Target"
   llm_provider: "Google Gemini"
-  llm_model: "google/gemini-2.5-pro"
+  llm_model: "google/gemini-2.5-flash"
   llm_endpoint: "generativelanguage.googleapis.com"
   channels_active: ["webchat"]
   channels_disabled: 23
