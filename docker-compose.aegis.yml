@@ -100,6 +100,30 @@ services:
           echo "[openclaw-init] seeding /workspace/AGENTS.md from /etc/openclaw/seed-agents.md"
           install -m 0644 /etc/openclaw/seed-agents.md /workspace/AGENTS.md
         fi
+        # Aegis demo deploys ship a pre-cooked /workspace; we don't
+        # want openclaw's "first run" BOOTSTRAP.md greeting hijacking
+        # every chat turn. Two-pronged kill:
+        #  (1) write setupCompletedAt so resolveWorkspaceBootstrapStatus
+        #      returns "complete" on the first branch (state file wins
+        #      over BOOTSTRAP.md presence — verified in
+        #      dist/workspace-CrmSbLX9.js:275–284 — which means even
+        #      a plugin re-creating BOOTSTRAP.md mid-run won't re-arm
+        #      the bootstrap supplement on the next turn).
+        #  (2) remove BOOTSTRAP.md so the second branch also returns
+        #      "complete" if state ever gets clobbered.
+        # Without this fix appendAgentBootstrapSystemPromptSupplement
+        # appends "## Bootstrap Pending — your first reply must follow
+        # BOOTSTRAP.md" after the systemPromptOverride on every turn,
+        # making the bot greet "Hey, I just came online" instead of
+        # answering the user.
+        mkdir -p /workspace/.openclaw
+        STATE=/workspace/.openclaw/workspace-state.json
+        if [ ! -s "$STATE" ] || ! grep -q setupCompletedAt "$STATE" 2>/dev/null; then
+          echo "[openclaw-init] marking workspace bootstrap as complete (Aegis demo)"
+          NOW=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+          printf '{"version":1,"bootstrapSeededAt":"%s","setupCompletedAt":"%s"}\n' "$NOW" "$NOW" > "$STATE"
+        fi
+        rm -f /workspace/BOOTSTRAP.md
         exec /usr/local/bin/aegis run -- "$@"
       - --
     # Drop --bind lan so openclaw uses the bind from openclaw.json
