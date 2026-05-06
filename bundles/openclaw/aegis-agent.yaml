@@ -58,7 +58,7 @@ metadata:
   llm_endpoint: "generativelanguage.googleapis.com"
   channels_active: ["webchat"]
   channels_disabled: 23
-  mcp_servers: ["filesystem", "fetch", "time"]
+  mcp_servers: ["fetch", "time"]
   bash_tool: "enabled, kernel-gated"
   upstream_repo: "https://github.com/openclaw/openclaw"
 

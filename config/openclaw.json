@@ -42,10 +42,6 @@
 
   "mcp": {
     "servers": {
-      "filesystem": {
-        "command": "npx",
-        "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
-      },
       "fetch": {
         "command": "python3",
         "args": ["-m", "mcp_server_fetch"]
