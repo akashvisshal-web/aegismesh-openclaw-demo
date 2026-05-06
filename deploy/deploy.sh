@@ -205,11 +205,19 @@ ec2_run "
         echo 'sudo apt-get update && sudo apt-get install -y jq' >&2
         exit 1
     fi
+    # Splice AGENTS.md into systemPromptOverride AND assert
+    # loopDetection is on. The latter is openclaw's equivalent of
+    # LangChain max_iterations / OpenAI Assistants run timeout /
+    # Anthropic Computer Use tool_use_failure termination — the
+    # bundle ships it disabled by default (tool-loop-detection-tVkbgKkw.js:6),
+    # which leaves unknown-tool retries unbounded. We force it on
+    # at deploy time even if config/openclaw.json forgets to.
     jq --rawfile agents config/AGENTS.md \
-       '.agents.defaults.systemPromptOverride = \$agents' \
+       '.agents.defaults.systemPromptOverride = \$agents
+        | .agents.defaults.loopDetection = {\"enabled\": true, \"unknownToolThreshold\": 3, \"globalCircuitBreakerThreshold\": 15}' \
        config/openclaw.json > config/openclaw.json.spliced
     bytes=\$(stat -c %s config/openclaw.json.spliced)
-    echo \"spliced seed: \${bytes} bytes (AGENTS.md inlined as systemPromptOverride)\"
+    echo \"spliced seed: \${bytes} bytes (AGENTS.md inlined as systemPromptOverride; loopDetection on)\"
 "
 ok "seed JSON ready (AGENTS.md inlined)"
 
