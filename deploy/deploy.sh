@@ -183,6 +183,36 @@ ec2_run "
 "
 ok "repo synced via git"
 
+# ── 2.5. Splice config/AGENTS.md into the seed JSON ─────────────────
+# OpenCLAW only injects `/workspace/AGENTS.md` content into the LLM
+# system prompt during the first-run interview (`bootstrapMode === "full"`,
+# guarded by `bootstrapPending`). After the workspace is bootstrapped
+# (which happens on first boot) the file is read but never reaches the
+# LLM. The supported escape hatch is `agents.defaults.systemPromptOverride`
+# in openclaw.json, which is honoured on every turn regardless of
+# bootstrap state. We splice the AGENTS.md content in here at deploy
+# time so the bot can attribute Aegis denies to the right layer in chat.
+say "2.5/7  splicing config/AGENTS.md into seed config (systemPromptOverride)"
+ec2_run "
+    set -e
+    cd '${REMOTE_DIR}'
+    if [ ! -r config/AGENTS.md ]; then
+        echo 'ERROR: config/AGENTS.md missing — required for systemPromptOverride splice' >&2
+        exit 1
+    fi
+    if ! command -v jq >/dev/null 2>&1; then
+        echo 'ERROR: jq not installed on ${EC2_HOST}; need it to splice AGENTS.md into seed' >&2
+        echo 'sudo apt-get update && sudo apt-get install -y jq' >&2
+        exit 1
+    fi
+    jq --rawfile agents config/AGENTS.md \
+       '.agents.defaults.systemPromptOverride = \$agents' \
+       config/openclaw.json > config/openclaw.json.spliced
+    bytes=\$(stat -c %s config/openclaw.json.spliced)
+    echo \"spliced seed: \${bytes} bytes (AGENTS.md inlined as systemPromptOverride)\"
+"
+ok "seed JSON ready (AGENTS.md inlined)"
+
 # Secrets: operator-dropped, host-local. Fail fast if missing so we
 # don't bring up openclaw with an empty GEMINI_API_KEY (which would
 # silently fall through to mock-LLM-only mode).
