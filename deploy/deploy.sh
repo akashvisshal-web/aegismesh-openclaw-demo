@@ -24,7 +24,16 @@
 # never leaves the host. Compose reads it via `set -a; source ...`.
 #
 # Run from the openclaw folder root:
-#     ./deploy/deploy.sh
+#     ./deploy/deploy.sh                # normal deploy (preserves state)
+#     ./deploy/deploy.sh --reseed       # drop openclaw-state volume so
+#                                       # config/openclaw.json gets re-
+#                                       # applied. Use after changing the
+#                                       # primary model, MCP server list,
+#                                       # gateway settings, or any seed-
+#                                       # only field. Loses the gateway
+#                                       # auth token — operator must
+#                                       # re-fetch it from container
+#                                       # logs after deploy.
 #
 # Exit codes:
 #   0 — deploy succeeded
@@ -33,6 +42,19 @@
 #   3 — health timed out; container is up but not healthy
 #   4 — bundle apply or verification failed; container running but
 #       not registered with the CP
+
+# ── Argv parsing ────────────────────────────────────────────────────
+RESEED=0
+for arg in "$@"; do
+    case "$arg" in
+        --reseed) RESEED=1 ;;
+        --help|-h)
+            sed -n '/^# Run from/,/^# Exit codes/p' "$0"
+            exit 0
+            ;;
+        *) echo "unknown flag: $arg" >&2; exit 1 ;;
+    esac
+done
 
 source "$(dirname "$0")/../scripts/_lib.sh"
 load_env
@@ -151,6 +173,28 @@ ec2_run "
         >/dev/null
 "
 ok "EC2 docker login OK"
+
+# ── 3.5. Optional reseed (drop persisted state volume) ──────────
+# Use this when config/openclaw.json has changed in a way the
+# entrypoint's "copy seed.json on first boot" pattern won't pick up
+# (because the persisted /root/.openclaw/openclaw.json already exists).
+# Loses the gateway auth token — operator pulls the new one from
+# `docker logs openclaw | grep "auth token"` after deploy.
+if (( RESEED )); then
+    say "3.5/7  --reseed: dropping openclaw_openclaw-state volume"
+    ec2_run "
+        cd '${REMOTE_DIR}'
+        if docker ps --format '{{.Names}}' | grep -q '^openclaw\$'; then
+            set -a; source ${HOST_ENV_FILE}; source ${NODE_ENV_FILE} 2>/dev/null || true; set +a
+            AEGIS_CORE_PROJECT=${PLATFORM_PROJECT} \
+            docker compose -f docker-compose.aegis.yml -p openclaw \
+                --env-file ${HOST_ENV_FILE} --env-file ${NODE_ENV_FILE} \
+                down openclaw 2>&1 | tail -3
+        fi
+        sudo docker volume rm openclaw_openclaw-state 2>/dev/null || true
+    " | sed 's/^/    /'
+    ok "state volume dropped — seed will re-apply on next start"
+fi
 
 # ── 4. Bring up openclaw ─────────────────────────────────────────
 say "4/7  docker compose up -d openclaw"
