@@ -50,6 +50,22 @@ services:
     cap_add:
       - NET_ADMIN
 
+    # Step-1 deploy declaration: openclaw is IPv4-only on this EC2.
+    # The host has no global IPv6 address (subnet has no v6 CIDR), so
+    # any v6 connect returns ENETUNREACH instantly — Happy Eyeballs
+    # gives up before trying A records, and Gemini dials fail.
+    #
+    # Disabling v6 inside the container netns means glibc reports "no
+    # AF_INET6 capability", so the resolver doesn't query AAAA, no v6
+    # IP enters the dial path, and the proxy's outbound naturally
+    # uses v4 — same effect as Cilium's `enable-ipv6=false` cluster
+    # declaration. Step 2 enables v6 at the AWS/host/docker layers and
+    # removes this block.
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+      net.ipv6.conf.lo.disable_ipv6: "1"
+
     # Image ENTRYPOINT is `["/usr/local/bin/aegis","run","--"]` and CMD
     # is `["node","/app/openclaw.mjs","gateway","--bind","lan"]`. We
     # override the ENTRYPOINT to insert a one-shot config-seed step
