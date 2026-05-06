@@ -87,17 +87,6 @@ internal_targets := {
 # clear comment about why DNS isn't an option.
 allowed_cidrs := {
 	"172.18.0.0/16",        # Aegis demo bridge — internal services only
-	# WORKAROUND: Google's primary egress block, covers Gemini API.
-	# This violates the principle in the comment above (public LLM
-	# ranges in static_allowed_cidrs erodes the DNS-bypass guarantee).
-	# It's needed for openclaw because the dnsproxy → /flow/allow →
-	# kernel BPF allowed_flows publish path isn't fully wired in this
-	# cross-host deploy: dnsproxy can dial the enforcer admin UDS
-	# (post-chmod), but per-PID flow entries don't materialise in the
-	# map by the time the MITM proxy dials the resolved IP. Concrete
-	# remediation belongs in the enforcer (publish handler) — once
-	# that's fixed, remove this CIDR. See openclaw deploy notes.
-	"216.239.32.0/19",      # Google generativelanguage.googleapis.com
 }
 
 # Deny rule the proxy capability_gate consults. Triggers when the
