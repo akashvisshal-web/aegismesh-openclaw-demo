@@ -118,13 +118,13 @@ services:
         # answering the user.
         mkdir -p /workspace/.openclaw
         STATE=/workspace/.openclaw/workspace-state.json
-        if [ ! -s "$STATE" ] || ! grep -q setupCompletedAt "$STATE" 2>/dev/null; then
+        if [ ! -s "$$STATE" ] || ! grep -q setupCompletedAt "$$STATE" 2>/dev/null; then
           echo "[openclaw-init] marking workspace bootstrap as complete (Aegis demo)"
-          NOW=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
-          printf '{"version":1,"bootstrapSeededAt":"%s","setupCompletedAt":"%s"}\n' "$NOW" "$NOW" > "$STATE"
+          NOW=$$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+          printf '{"version":1,"bootstrapSeededAt":"%s","setupCompletedAt":"%s"}\n' "$$NOW" "$$NOW" > "$$STATE"
         fi
         rm -f /workspace/BOOTSTRAP.md
-        exec /usr/local/bin/aegis run -- "$@"
+        exec /usr/local/bin/aegis run -- "$$@"
       - --
     # Drop --bind lan so openclaw uses the bind from openclaw.json
     # (gateway.bind=lan there). Keeping a single source of truth
