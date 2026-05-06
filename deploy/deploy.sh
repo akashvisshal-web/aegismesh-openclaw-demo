@@ -115,6 +115,41 @@ fi
 ok "platform compose project '${PLATFORM_PROJECT}' is up: ${platform_status}"
 
 # 1c. Required platform services are healthy.
+#
+# Two posture levels:
+#   - Soft warn for "Up but not healthy" (could just be starting).
+#   - Hard fail for ANY service in `Exited` state. We learned the hard
+#     way: aegis-edge-proxy crashed at boot with PermissionDenied on
+#     SVID fetch, and because `docker compose up -d` itself returned 0,
+#     the deploy reported success even though EXEC_DENYLIST and
+#     FILE_DENYLIST never populated downstream. An Exited infra
+#     container is a silent kill-switch on kernel-level deny — refuse
+#     to ship on top of that.
+#
+# We use `docker ps -a` (capital A) so Exited containers are visible —
+# the default `docker ps` only lists running ones, which is exactly
+# why this slipped through last time.
+exited=$(ec2_run "
+    docker ps -a --filter label=com.docker.compose.project=${PLATFORM_PROJECT} \
+        --filter status=exited \
+        --format '{{.Names}}\t{{.Status}}'
+")
+if [[ -n "$exited" ]]; then
+    warn "platform services in Exited state — refusing to deploy on top of broken infra:"
+    printf '%s\n' "$exited" | sed 's/^/    /'
+    # Show last 30 lines from each so the operator sees the crash reason
+    # without a separate ssh round-trip. `awk '{print $1}'` extracts the
+    # service name from the first column.
+    while IFS=$'\t' read -r svc _rest; do
+        [[ -z "$svc" ]] && continue
+        warn "    --- last 30 lines from ${svc} ---"
+        ec2_run "docker logs --tail 30 ${svc} 2>&1" | sed 's/^/      /' || true
+    done <<< "$exited"
+    bad "fix the failing service(s) above before re-running deploy.sh
+    Common cause: SPIRE workload entry not registered for the service's
+    SPIFFE id (look for 'PermissionDenied' / 'no identity issued')."
+fi
+
 unhealthy=$(ec2_run "
     docker ps --filter label=com.docker.compose.project=${PLATFORM_PROJECT} \
         --format '{{.Names}}\t{{.Status}}' \

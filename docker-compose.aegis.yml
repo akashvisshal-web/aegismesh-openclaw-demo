@@ -89,6 +89,17 @@ services:
           echo "[openclaw-init] seeding /root/.openclaw/openclaw.json from /etc/openclaw/seed.json"
           cp /etc/openclaw/seed.json /root/.openclaw/openclaw.json
         fi
+        # AGENTS.md is openclaw's per-workspace agent-context file —
+        # it gets prepended to every LLM turn as system context. We
+        # always overwrite the workspace copy from the bind-mounted
+        # seed so deploys carry the canonical Aegis-aware instructions
+        # (recognise + surface kernel denies). Operators who want to
+        # edit it should change config/AGENTS.md in the openclaw repo
+        # and redeploy.
+        if [ -f /etc/openclaw/seed-agents.md ]; then
+          echo "[openclaw-init] seeding /workspace/AGENTS.md from /etc/openclaw/seed-agents.md"
+          install -m 0644 /etc/openclaw/seed-agents.md /workspace/AGENTS.md
+        fi
         exec /usr/local/bin/aegis run -- "$@"
       - --
     # Drop --bind lan so openclaw uses the bind from openclaw.json
@@ -229,6 +240,11 @@ services:
       # Seed config — read-only, lives at a sibling path so it isn't
       # the target of openclaw's atomic rename. Used by entrypoint.
       - ./config/openclaw.json:/etc/openclaw/seed.json:ro
+      # Aegis-aware agent context (system prompt). The entrypoint
+      # copies this into /workspace/AGENTS.md on every boot so the
+      # LLM is told how to recognise + explain kernel denies instead
+      # of silently failing on tool errors.
+      - ./config/AGENTS.md:/etc/openclaw/seed-agents.md:ro
       # Plugin runtime deps — OpenCLAW does a one-shot npm install of
       # ~15 packages on first gateway boot (modelcontextprotocol/sdk,
       # homebridge/ciao, playwright-core, etc). Persisting this dir as
