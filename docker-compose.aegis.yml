@@ -132,6 +132,18 @@ services:
     # localhost" drift class.
     command: ["node", "/app/openclaw.mjs", "gateway"]
 
+    # G5 (arch/all-four) — pin the host-local secrets file so docker
+    # compose loads ${AEGIS_CORE_HOST}, ${AEGIS_CP_HTTP_PORT}, and the
+    # other interpolation vars on every recreate without the operator
+    # having to `set -a; source /etc/aegis/openclaw.env` first. The
+    # `required: false` form keeps local dev (where the file isn't
+    # present) working — compose silently skips missing optional env
+    # files. On EC2 the file is dropped by deploy/host-openclaw.env
+    # provisioning (mode 0640 root:ubuntu).
+    env_file:
+      - path: /etc/aegis/openclaw.env
+        required: false
+
     # Same kernel as the running aegis-enforcer/aegis-sensor — required
     # for kernel-attested PID→agent attribution and uprobe visibility.
     pid: "host"
@@ -175,10 +187,16 @@ services:
       # semantic-firewall service (resolved by name on aegis-full).
       AEGIS_FIREWALL_ENABLED: "true"
       AEGIS_FIREWALL_HOSTS: "generativelanguage.googleapis.com"
-      # Tier 2 lives on the core EC2 — port 8088 is not currently exposed
-      # cross-host, so this URL will fail to dial. fail_closed=false means
-      # Tier 1 (in-process Go regex) still runs and traffic isn't blocked.
-      AEGIS_FIREWALL_TIER2_URL: "http://${AEGIS_CORE_HOST:-semantic-firewall}:${AEGIS_TIER2_PORT:-8088}"
+      # G4 (arch/all-four) — Tier 2 lives on the core EC2. The
+      # cross-host firewall publishes on host port 18088 (docker maps
+      # container :8088 → host :18088 in the platform's compose); the
+      # bare 8088 is only reachable from peers on the same docker
+      # bridge. Default to the cross-host port so combined-mode
+      # operators only need to override when running everything on a
+      # single host. fail_closed=false means Tier 1 (in-process Go
+      # regex) still runs and traffic isn't blocked even if Tier 2 is
+      # unreachable.
+      AEGIS_FIREWALL_TIER2_URL: "http://${AEGIS_CORE_HOST:-semantic-firewall}:${AEGIS_TIER2_PORT:-18088}"
       AEGIS_FIREWALL_MODE: "enforce"
       AEGIS_FIREWALL_FAIL_CLOSED: "false"
       AEGIS_FIREWALL_CP_URL: "http://${AEGIS_CORE_HOST:-control-plane}:${AEGIS_CP_HTTP_PORT:-18080}"
