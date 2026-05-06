@@ -28,6 +28,7 @@
       "model": {
         "primary": "google/gemini-2.5-flash"
       },
+      "thinkingDefault": "off",
       "workspace": "/workspace"
     },
     "list": [
