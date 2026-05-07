@@ -24,8 +24,25 @@
 # global scope — i.e., before any FROM — for them to be visible
 # inside subsequent FROM directives. Buildkit is more permissive
 # but EC2 still uses the legacy builder (no buildx).
+#
+# AEGIS_TAG default tracks the rearch-5 line. The runner image at
+# this tag is what aegis bundle apply / aegis-proxy / secretsctl all
+# come from in the wrap. Bumping this default = bumping the bundled
+# aegis binary set; the override at build-time (--build-arg
+# AEGIS_TAG=...) takes precedence so the build script can pin
+# exactly to whatever the operator chose in .env.
+#
+# History: 0.6.0 → 0.7.5 → 0.7.6 (rearch-5 follow-up B — picks up
+# the new `agent_name` field on EnrollBody so the userspace
+# cgroup→agent mirror in the enforcer can resolve `agent_id="openclaw"`
+# for ALL kernel rows from the openclaw container's cgroup, not just
+# the 1-in-13 rows the M35.1 PID-cache happened to cover. Also
+# carries the proxy intercept dial-retry fix from rearch-5
+# follow-up C — synchronous publish + EPERM-only single-shot retry
+# so allowlisted upstream dials don't bomb with 502 on the residual
+# kernel-map-update window).
 ARG ECR_REGISTRY=760944857843.dkr.ecr.ap-south-1.amazonaws.com
-ARG AEGIS_TAG=0.6.0
+ARG AEGIS_TAG=0.7.6
 ARG OPENCLAW_UPSTREAM_IMAGE=ghcr.io/openclaw/openclaw:latest
 
 # ── Stage 1: extract aegis binaries from the runner image ────────
@@ -149,9 +166,13 @@ CMD ["node", "/app/openclaw.mjs", "gateway", "--bind", "lan"]
 HEALTHCHECK --interval=10s --timeout=3s --start-period=45s --retries=6 \
     CMD node -e "fetch('http://127.0.0.1:18789/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
-# Image metadata.
+# Image metadata. `com.aegis.runner-tag` carries the AEGIS_TAG used at
+# build time so `docker inspect` can confirm which aegis binary set
+# is bundled — useful when verifying that the new `agent_name` enroll-
+# body field landed in the wrap (rearch-5 follow-up B).
 LABEL org.opencontainers.image.title="OpenCLAW (Aegis-wrapped)" \
       org.opencontainers.image.description="OpenCLAW with kernel-level governance via Aegis Mesh" \
       org.opencontainers.image.source="https://github.com/openclaw/openclaw" \
       com.aegis.bundle="/etc/aegis/bundle" \
-      com.aegis.upstream="aegismesh/runner:${AEGIS_TAG}"
+      com.aegis.upstream="aegismesh/runner:${AEGIS_TAG}" \
+      com.aegis.runner-tag="${AEGIS_TAG}"
