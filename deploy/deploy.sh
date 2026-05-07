@@ -338,6 +338,7 @@ ec2_run "
         -e AEGIS_CP_HTTP=${CP_URL_REMOTE} \
         -e AEGIS_CP_URL=${CP_URL_REMOTE} \
         -e AEGIS_CP_ADMIN_TOKEN=\"\${AEGIS_CP_ADMIN_TOKEN:-}\" \
+        -e AEGIS_SPIRE_PARENT_ID=\"\${AEGIS_SPIRE_PARENT_ID:-}\" \
         ${ECR_REGISTRY}/aegismesh/runner:${AEGIS_TAG} \
         aegis bundle apply --control-plane ${CP_URL_REMOTE} /etc/aegis/bundle/ 2>&1
 " | sed 's/^/    /'
