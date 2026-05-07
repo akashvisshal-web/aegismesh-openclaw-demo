@@ -33,6 +33,120 @@
 #   · Confirm the platform compose project is up and healthy.
 
 services:
+  # ── bundle-applier (rearch-5 follow-up A) ──────────────────────────
+  # One-shot init container — pushes the AgentCard + 4 rego policies to
+  # the control-plane on every `docker compose up --force-recreate`.
+  # The main `openclaw` service has `depends_on: bundle-applier:
+  # condition: service_completed_successfully`, so the apply runs first
+  # and the openclaw container only starts after it exits 0.
+  #
+  # Architectural rationale: previously `aegis bundle apply` was an
+  # operator-run step (deploy.sh step 6) that lived OUTSIDE compose.
+  # Container restarts via `docker compose up --force-recreate`
+  # (e.g. after an EC2 reboot, image bump, or `aegis platform up`)
+  # bypassed the apply step and left OPA holding the prior bundle
+  # (or, after `aegis platform down/up` cycles, no bundle at all —
+  # which is what the rearch-5 validation hit: dnsproxy denies every
+  # public lookup including the LLM endpoint).
+  #
+  # 10 evals on placement (winner = #5 — compose-level
+  # service_completed_successfully):
+  #
+  #  1. CP-side filesystem watcher on bundles/ → reject; couples CP to
+  #     filesystem layout, doesn't help when bundle is mounted into a
+  #     different container's namespace.
+  #  2. CP-side bundle reconciler (every N seconds) → reject; polling
+  #     loop with no event source is wasted cycles + adds drift window.
+  #  3. Init-container in compose `aegis bundle apply` exits 0 →
+  #     identical to #5 mechanically; #5 is the canonical compose
+  #     spelling.
+  #  4. Sidecar daemon subscribing to inotify → reject; same problem
+  #     as #1 plus sidecar lifecycle complexity.
+  #  5. compose `depends_on: condition: service_completed_successfully`
+  #     on a one-shot bundle-applier service → WINNER. Compose-native,
+  #     deterministic, runs on every `up --force-recreate`, exits 0
+  #     blocks the dependent service start, no daemon-process to
+  #     babysit.
+  #  6. Make `aegis platform up` call `bundle apply` automatically →
+  #     reject; bundle-apply is a per-agent action, `platform up` is a
+  #     per-host action, conflating them couples agent registration to
+  #     platform topology.
+  #  7. Bake the apply into the runner image's entrypoint → reject;
+  #     entrypoint is per-process, not per-stack — would force every
+  #     openclaw container restart to re-apply, even when the bundle
+  #     hasn't changed (and would crash the proxy at startup if the CP
+  #     was momentarily unreachable).
+  #  8. Docker healthcheck gating readiness on bundle-applied → reject;
+  #     `depends_on: condition: service_healthy` tied to in-process
+  #     state-flag would conflate "bundle pushed" with "agent healthy",
+  #     making bundle re-applies require restart.
+  #  9. Postgres trigger on agent_cards table → reject; tightly couples
+  #     bundle staging to the audit DB schema.
+  # 10. SystemD `Wants=` ordering → reject; we're in compose, not
+  #     systemd; equivalent compose primitive is exactly #5.
+  #
+  # The applier mounts the SAME bundle volume the main openclaw
+  # container does (./bundles/openclaw:/etc/aegis/bundle:ro), reaches
+  # the CP through the platform's docker-bridge alias `control-plane`
+  # OR cross-host via ${AEGIS_CORE_HOST} from /etc/aegis/node.env.
+  openclaw-bundle-applier:
+    image: ${ECR_REGISTRY:-760944857843.dkr.ecr.ap-south-1.amazonaws.com}/aegismesh/runner:${AEGIS_TAG:-0.7.5}
+    container_name: openclaw-bundle-applier
+    restart: "no"  # one-shot
+    labels:
+      com.aegis.demo: "openclaw"
+      com.aegis.demo.role: "bundle-applier"
+    networks:
+      - aegis-full
+    env_file:
+      - path: /etc/aegis/openclaw.env
+        required: false
+      # node.env on multi-node: provides AEGIS_CORE_HOST + AEGIS_CP_HTTP_PORT
+      # so the applier can reach the cross-host CP without hardcoded IPs.
+      - path: /etc/aegis/node.env
+        required: false
+    environment:
+      # The aegis CLI reads AEGIS_CP_HTTP (cmd/aegis/bundle.go:139); pass
+      # both AEGIS_CP_URL (used elsewhere) and AEGIS_CP_HTTP for belt-and-
+      # braces. Falls back to the docker DNS name `control-plane` when
+      # the EC2 doesn't have node.env (combined-mode dev).
+      AEGIS_CP_HTTP: "http://${AEGIS_CORE_HOST:-control-plane}:${AEGIS_CP_HTTP_PORT:-18080}"
+      AEGIS_CP_URL:  "http://${AEGIS_CORE_HOST:-control-plane}:${AEGIS_CP_HTTP_PORT:-18080}"
+    volumes:
+      # Same bundle dir as the main openclaw service. Read-only — the
+      # applier never writes here.
+      - ./bundles/openclaw:/etc/aegis/bundle:ro
+      # docker.sock so spire-server entry-create (called transitively by
+      # the CP's spire-registrar) can docker-exec into spire-server. Same
+      # mount as the original deploy.sh step 6 had.
+      - /var/run/docker.sock:/var/run/docker.sock
+    # Wait for the CP HTTP endpoint to be reachable before applying. The
+    # CP's docker-bridge alias `control-plane` is published by the
+    # platform compose project; on cross-host setups (openclaw node →
+    # core EC2) the publish is at ${AEGIS_CORE_HOST}:18080. Either way
+    # we curl /health before the apply to fail fast on a misconfigured
+    # platform stack rather than silently succeeding with empty rego.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        CP_URL="$${AEGIS_CP_HTTP:-http://control-plane:18080}"
+        echo "[bundle-applier] waiting for CP at $$CP_URL/health"
+        for i in $$(seq 1 60); do
+          if curl -fsS "$$CP_URL/health" >/dev/null 2>&1; then
+            echo "[bundle-applier] CP ready after $$i probe(s)"
+            break
+          fi
+          if [ "$$i" = "60" ]; then
+            echo "[bundle-applier] CP not ready after 60s; aborting" >&2
+            exit 2
+          fi
+          sleep 1
+        done
+        echo "[bundle-applier] aegis bundle apply --control-plane $$CP_URL /etc/aegis/bundle/"
+        exec /usr/local/bin/aegis bundle apply --control-plane "$$CP_URL" /etc/aegis/bundle/
+
   openclaw:
     # Built + pushed by Phase 8 (deferred — review Dockerfile.openclaw
     # in Phase 7 first). Until that's done, `docker compose up` will
@@ -42,6 +156,14 @@ services:
     labels:
       com.aegis.demo: "openclaw"
       com.aegis.demo.target: "bounty"
+    # rearch-5 follow-up A — wait for the one-shot applier to have
+    # pushed the AgentCard + rego to the CP/OPA before openclaw boots.
+    # `service_completed_successfully` blocks if the applier exits non-
+    # zero (CP unreachable, bundle malformed, etc.) so we never start
+    # openclaw on top of an empty / stale OPA policy store.
+    depends_on:
+      openclaw-bundle-applier:
+        condition: service_completed_successfully
 
     # Root because aegis run writes iptables rules; the runner drops
     # the inner `node /app/openclaw.mjs` to a non-root uid (1337) via
