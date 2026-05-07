@@ -323,13 +323,21 @@ say "6/7  aegis bundle apply — register AgentCard + rego with CP"
 # Pass both: the env var so any other code path that reads it sees the
 # right value, and the flag so this exact command can't be silently
 # undone by a different default.
+# AEGIS_CP_ADMIN_TOKEN — forwarded from /etc/aegis/openclaw.env on the
+# node into the runner container. When set, the registrar's CP fallback
+# kicks in for cross-host SPIRE entry registration: if `docker exec
+# aegis-spire-server-1` fails locally (no such container), the registrar
+# POSTs to <CP>/api/v1/spire/entry which docker-execs server-side. Empty
+# token = old behaviour (warning + skip; operator must register by hand).
 ec2_run "
+    set -a; source ${HOST_ENV_FILE}; set +a
     docker run --rm \
         --network ${PLATFORM_PROJECT_NETWORK:-aegis-full} \
         -v ${REMOTE_DIR}/bundles/openclaw:/etc/aegis/bundle:ro \
         -v /var/run/docker.sock:/var/run/docker.sock \
         -e AEGIS_CP_HTTP=${CP_URL_REMOTE} \
         -e AEGIS_CP_URL=${CP_URL_REMOTE} \
+        -e AEGIS_CP_ADMIN_TOKEN=\"\${AEGIS_CP_ADMIN_TOKEN:-}\" \
         ${ECR_REGISTRY}/aegismesh/runner:${AEGIS_TAG} \
         aegis bundle apply --control-plane ${CP_URL_REMOTE} /etc/aegis/bundle/ 2>&1
 " | sed 's/^/    /'
