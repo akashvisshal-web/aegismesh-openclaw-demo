@@ -26,11 +26,24 @@
 
 source "$(dirname "$0")/_lib.sh"
 load_env
-require_env AWS_REGION AWS_ACCOUNT AEGIS_TAG OPENCLAW_AEGIS_TAG \
-            EC2_HOST EC2_SSH_USER EC2_SSH_KEY
+# Always-required vars: ECR target + AEGIS_TAG (the runner base) +
+# OPENCLAW_AEGIS_TAG (the wrap image we're producing).
+require_env AWS_REGION AWS_ACCOUNT AEGIS_TAG OPENCLAW_AEGIS_TAG
+# EC2_* are only required when we're actually shelling to a remote
+# host. is_local_build_mode() is true when EC2_HOST is unset (or when
+# LOCAL_BUILD=1 is forced) — in that case we run the docker commands
+# directly on the operator's machine with no SSH dance.
+if ! is_local_build_mode; then
+    require_env EC2_HOST EC2_SSH_USER EC2_SSH_KEY
+fi
 derive_ecr_registry
 
-REMOTE_BUILD_DIR="${REMOTE_BUILD_DIR:-/home/${EC2_SSH_USER}/openclaw-build}"
+if is_local_build_mode; then
+    say "build mode: LOCAL (no EC2_HOST set; running docker on this machine)"
+    REMOTE_BUILD_DIR="${PROJECT_ROOT}"
+else
+    REMOTE_BUILD_DIR="${REMOTE_BUILD_DIR:-/home/${EC2_SSH_USER}/openclaw-build}"
+fi
 IMAGE_REPO="openclaw/openclaw-aegis"
 IMAGE_REF="${ECR_REGISTRY}/${IMAGE_REPO}:${OPENCLAW_AEGIS_TAG}"
 
@@ -63,17 +76,24 @@ if ! aws ecr describe-repositories \
 fi
 ok "ECR repo ${IMAGE_REPO} ready"
 
-# ── 2. Sync Dockerfile to EC2 ────────────────────────────────────
-say "2/6  rsync Dockerfile.openclaw → ${EC2_HOST}:${REMOTE_BUILD_DIR}"
-ec2_run "mkdir -p ${REMOTE_BUILD_DIR}"
+# ── 2. Sync Dockerfile to build host ─────────────────────────────
+# In local-build mode the Dockerfile is already in PROJECT_ROOT so
+# nothing to sync — just touch the dir to keep step numbering stable.
+if is_local_build_mode; then
+    say "2/6  Dockerfile.openclaw is local (skipping rsync)"
+    ok "Dockerfile in place at ${PROJECT_ROOT}/Dockerfile.openclaw"
+else
+    say "2/6  rsync Dockerfile.openclaw → ${EC2_HOST}:${REMOTE_BUILD_DIR}"
+    ec2_run "mkdir -p ${REMOTE_BUILD_DIR}"
 
-ssh_key="${EC2_SSH_KEY/#\~/$HOME}"
-rsync_ssh="ssh -i ${ssh_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
-rsync -az \
-    -e "${rsync_ssh}" \
-    "${PROJECT_ROOT}/Dockerfile.openclaw" \
-    "${EC2_SSH_USER}@${EC2_HOST}:${REMOTE_BUILD_DIR}/"
-ok "Dockerfile synced"
+    ssh_key="${EC2_SSH_KEY/#\~/$HOME}"
+    rsync_ssh="ssh -i ${ssh_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+    rsync -az \
+        -e "${rsync_ssh}" \
+        "${PROJECT_ROOT}/Dockerfile.openclaw" \
+        "${EC2_SSH_USER}@${EC2_HOST}:${REMOTE_BUILD_DIR}/"
+    ok "Dockerfile synced"
+fi
 
 # ── 3. ECR login + pull base images on EC2 ───────────────────────
 say "3/6  ECR login + pull bases on EC2"

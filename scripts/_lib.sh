@@ -77,13 +77,34 @@ ec2_ssh() {
         -o UserKnownHostsFile=/dev/null \
         -o LogLevel=ERROR \
         -o ConnectTimeout=10 \
+        -o ServerAliveInterval=30 \
+        -o ServerAliveCountMax=20 \
         -T \
         "${EC2_SSH_USER}@${EC2_HOST}" "$@"
 }
 
+# is_local_build_mode: true when no EC2_HOST is set (the operator is
+# running this directly on a docker-capable host — e.g. an existing
+# openclaw-node, or a Linux/buildx-equipped Mac). Auto-detected so the
+# operator doesn't have to remember an explicit env flag; can also be
+# forced with LOCAL_BUILD=1.
+is_local_build_mode() {
+    [[ "${LOCAL_BUILD:-}" == "1" ]] && return 0
+    [[ -z "${EC2_HOST:-}" ]]
+}
+
+# ec2_run: dispatches to either ec2_ssh (when EC2_HOST set) or local
+# bash (when in local-build mode). The single-string-arg contract is
+# preserved so heredocs / pipes work either way. Migrating from "EC2
+# always" to "EC2-or-local" without rewriting every caller.
 ec2_run() {
-    # Remote command runs as a single string so heredocs / pipes work.
-    ec2_ssh "$@"
+    if is_local_build_mode; then
+        # Local mode — execute in the operator's shell. Inherit env
+        # so AWS / ECR_REGISTRY / AEGIS_TAG flow through.
+        bash -c "$1"
+    else
+        ec2_ssh "$@"
+    fi
 }
 
 # ─── ECR registry derivation ───────────────────────────────────────
