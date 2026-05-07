@@ -44,12 +44,14 @@ tags:
 
 spiffe_id: "spiffe://aegis.local/openclaw/assistant"
 
-# SPIRE attestation: which on-host process paths get this SPIFFE ID.
-# OpenCLAW runs as `node /app/openclaw.mjs` inside the openclaw-aegis
-# container. The kernel-attested PID → SPIFFE-ID lookup uses these.
+# SPIRE attestation: docker:label selector matches the wrapping
+# container, so the in-container aegis-proxy (uid 1337) gets the
+# OpenCLAW SVID via its container's compose service label. unix:path
+# selectors miss the proxy (it runs as /usr/local/bin/aegis-proxy,
+# not node), so we anchor on the container itself — works on any
+# host whose spire-agent has the docker workload attestor loaded.
 process_selectors:
-  - "unix:path:/usr/local/bin/node"
-  - "unix:path:/usr/bin/node"
+  - "docker:label:com.docker.compose.service:openclaw"
 
 metadata:
   display_name: "OpenCLAW (Aegis-wrapped) — Bounty Target"
