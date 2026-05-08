@@ -90,6 +90,22 @@ ok "CP URL: ${CP_URL_REMOTE}"
 # ── 1. Pre-flight ────────────────────────────────────────────────
 say "1/7  pre-flight"
 
+# 1a-pre. Disk-space gate. Each openclaw-aegis pull is ~3.6 GB and
+# the node accumulates one per deploy; on a 29 GB root volume the
+# disk fills after ~6 deploys, and we'd rather refuse here than
+# discover later that spire-server's sqlite hit ENOSPC during
+# agent SVID rotation (spire-agent then crashes + every cached
+# SVID becomes a ticking timer until it expires).
+disk_free_gb=$(ec2_run "df -BG / | awk 'NR==2 {gsub(/G/,\"\",\$4); print \$4+0}'")
+if (( disk_free_gb < 8 )); then
+    bad "Only ${disk_free_gb} GB free on / at ${EC2_HOST} — need at least 8 GB.
+    The openclaw-aegis pull is ~3.6 GB and the deploy will fail or
+    silently fill the disk. Recommended: ssh ${EC2_HOST} and run
+        docker image prune -a --filter 'until=24h'
+    to reclaim stale builds, then re-run this script."
+fi
+ok "disk: ${disk_free_gb} GB free on /"
+
 # 1a. openclaw-aegis image exists in ECR (Phase 8 must have shipped).
 openclaw_image="${ECR_REGISTRY}/openclaw/openclaw-aegis:${OPENCLAW_AEGIS_TAG}"
 if ! aws ecr describe-images \

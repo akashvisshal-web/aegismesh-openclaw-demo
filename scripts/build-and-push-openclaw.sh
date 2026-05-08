@@ -128,6 +128,25 @@ say "5/6  docker push ${IMAGE_REF}"
 ec2_run "docker push ${IMAGE_REF} 2>&1 | tail -3" | sed 's/^/    /'
 ok "image pushed"
 
+# ── 5.5. Prune stale local builds ────────────────────────────────
+# Each openclaw-aegis build is ~3.6 GB. Without pruning, every
+# deploy adds another image to the local docker cache and a
+# 29 GB root volume fills after ~6 deploys. Once disk hits ~90 %,
+# spire-server's sqlite WAL can ENOSPC during agent SVID rotation
+# and cascade into spire-agent crash + lost SVIDs across the
+# cluster. Drop everything except the just-pushed tag and the
+# tag currently mounted in the running openclaw container.
+say "5.5/6  prune stale openclaw-aegis images on ${EC2_HOST}"
+ec2_run "
+    KEEP_NEW='${OPENCLAW_AEGIS_TAG}'
+    KEEP_RUNNING=\$(docker inspect openclaw --format '{{.Config.Image}}' 2>/dev/null | awk -F: '{print \$NF}')
+    docker images '${ECR_REGISTRY}/${IMAGE_REPO}' --format '{{.Tag}} {{.ID}}' \
+        | awk -v new=\"\$KEEP_NEW\" -v cur=\"\$KEEP_RUNNING\" \
+            '\$1!=new && \$1!=cur && \$1!=\"<none>\" { print \$2 }' \
+        | xargs -r docker rmi 2>&1 | tail -3 || true
+" | sed 's/^/    /'
+ok "stale builds pruned"
+
 # ── 6. Verify + capture digest ───────────────────────────────────
 say "6/6  verify ECR has ${IMAGE_REF}"
 digest=$(aws ecr describe-images \
