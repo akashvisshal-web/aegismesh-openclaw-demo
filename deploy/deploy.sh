@@ -293,7 +293,10 @@ say "4/7  docker compose up -d openclaw"
 # pass that resolves ${GEMINI_API_KEY} etc. inside the compose YAML.
 ec2_run "
     cd ${REMOTE_DIR}
-    set -a; source ${HOST_ENV_FILE}; set +a
+    set -a
+    [ -f ${HOST_ENV_FILE} ] && source ${HOST_ENV_FILE}
+    [ -f ${NODE_ENV_FILE} ] && source ${NODE_ENV_FILE}
+    set +a
     AEGIS_CORE_PROJECT=${PLATFORM_PROJECT} \
     docker compose -f docker-compose.aegis.yml -p openclaw up -d openclaw
 "
@@ -346,7 +349,10 @@ say "6/7  aegis bundle apply — register AgentCard + rego with CP"
 # POSTs to <CP>/api/v1/spire/entry which docker-execs server-side. Empty
 # token = old behaviour (warning + skip; operator must register by hand).
 ec2_run "
-    set -a; source ${HOST_ENV_FILE}; set +a
+    set -a
+    [ -f ${HOST_ENV_FILE} ] && source ${HOST_ENV_FILE}
+    [ -f ${NODE_ENV_FILE} ] && source ${NODE_ENV_FILE}
+    set +a
     docker run --rm \
         --network ${PLATFORM_PROJECT_NETWORK:-aegis-full} \
         -v ${REMOTE_DIR}/bundles/openclaw:/etc/aegis/bundle:ro \
