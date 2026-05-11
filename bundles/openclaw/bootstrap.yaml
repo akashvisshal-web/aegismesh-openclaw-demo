@@ -1,0 +1,84 @@
+# openclaw/bundles/openclaw/bootstrap.yaml
+# =====================================================================
+# M37 — Agent Bootstrap Contract for openclaw.
+#
+# Replaces the bespoke compose-entrypoint bash that pre-M37 cp'd
+# `/etc/openclaw/seed.json` into `/root/.openclaw/openclaw.json` and
+# seeded `/workspace/AGENTS.md` + `workspace-state.json`. The runner
+# now reads this YAML at startup (via AEGIS_BOOTSTRAP_CONFIG env in
+# the compose file), renders every file declared below into the
+# container's filesystem, and only then spawns the supervised
+# openclaw gateway. A fresh EC2 with an empty `openclaw-state` volume
+# no longer breaks the deploy.
+#
+# Templates resolve relative to this file's directory (the runner
+# uses TemplatesDir to anchor relative paths). All paths must be
+# absolute on the container side.
+#
+# Idempotency contract:
+#   - check: file-exists (default) — skip if Path already exists.
+#     openclaw.json + workspace-state.json use this so the operator's
+#     in-container edits / openclaw's own writes survive container
+#     restarts.
+#   - check: always — re-render every boot. AGENTS.md uses this so
+#     deploys that ship a fresh AGENTS.md actually take effect (the
+#     prior cp-once entrypoint had the same effect via `install -m`).
+#
+# Secrets contract:
+#   - GEMINI_API_KEY is consumed by openclaw at *runtime* from the
+#     container env (compose `environment:` block), NOT from
+#     `/root/.openclaw/openclaw.json`. We therefore declare it under
+#     `requires.env` (fail fast at the bootstrap phase if missing)
+#     but do NOT splice it into the rendered template — keeping the
+#     bundle file plaintext-safe to commit + grep.
+templates_dir: ""   # resolves to the directory containing this file
+files:
+  - path: /root/.openclaw/openclaw.json
+    template: templates/openclaw.json
+    check: file-exists
+    mode: "0640"
+    dir: "0755"
+
+  - path: /workspace/AGENTS.md
+    template: templates/AGENTS.md
+    check: always
+    mode: "0644"
+    dir: "0755"
+
+  - path: /workspace/.openclaw/workspace-state.json
+    # Inline because the body is tiny and the only thing that
+    # actually matters is the presence of `setupCompletedAt` — the
+    # exact timestamp is irrelevant (openclaw's appendAgentBootstrap-
+    # SystemPromptSupplement returns "complete" for any present-set
+    # value). Hard-coding it keeps the bundle deterministic + lets
+    # us drop the runtime `date` call from the entrypoint script.
+    inline: |
+      {"version":1,"bootstrapSeededAt":"1970-01-01T00:00:00.000Z","setupCompletedAt":"1970-01-01T00:00:00.000Z"}
+    check: file-exists
+    mode: "0644"
+    dir: "0755"
+
+steps:
+  # Drop openclaw's first-run BOOTSTRAP.md if it sneaks in (e.g.
+  # workspace-state.json got clobbered, or a plugin re-creates it
+  # mid-run). Without this, appendAgentBootstrapSystemPromptSupplement
+  # appends "## Bootstrap Pending — your first reply must follow
+  # BOOTSTRAP.md" after the systemPromptOverride on every turn,
+  # making the bot greet "Hey, I just came online" instead of
+  # answering the user.
+  #
+  # Idempotent — `rm -f` exits 0 whether the file exists or not.
+  - id: drop-bootstrap-md
+    cmd: ["rm", "-f", "/workspace/BOOTSTRAP.md"]
+    timeout: 5s
+
+requires:
+  env:
+    # Hard fail before the openclaw gateway starts if the operator
+    # forgot to supply the LLM credential. Better than a `401
+    # Unauthorized` ten seconds into the first chat turn.
+    - GEMINI_API_KEY
+  mounts:
+    # /workspace is the docker named volume — must be mounted by
+    # compose. Fails fast if the operator dropped the volume binding.
+    - /workspace

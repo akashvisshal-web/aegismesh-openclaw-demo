@@ -203,51 +203,22 @@ services:
     # whatever `command:` below resolves to. The `--` shell-arg
     # token at the bottom of the entrypoint list becomes $0 inside
     # the bash script, so $@ gets exactly the compose `command:`.
-    entrypoint:
-      - /bin/bash
-      - -c
-      - |
-        if [ ! -f /root/.openclaw/openclaw.json ]; then
-          echo "[openclaw-init] seeding /root/.openclaw/openclaw.json from /etc/openclaw/seed.json"
-          cp /etc/openclaw/seed.json /root/.openclaw/openclaw.json
-        fi
-        # AGENTS.md is openclaw's per-workspace agent-context file —
-        # it gets prepended to every LLM turn as system context. We
-        # always overwrite the workspace copy from the bind-mounted
-        # seed so deploys carry the canonical Aegis-aware instructions
-        # (recognise + surface kernel denies). Operators who want to
-        # edit it should change config/AGENTS.md in the openclaw repo
-        # and redeploy.
-        if [ -f /etc/openclaw/seed-agents.md ]; then
-          echo "[openclaw-init] seeding /workspace/AGENTS.md from /etc/openclaw/seed-agents.md"
-          install -m 0644 /etc/openclaw/seed-agents.md /workspace/AGENTS.md
-        fi
-        # Aegis demo deploys ship a pre-cooked /workspace; we don't
-        # want openclaw's "first run" BOOTSTRAP.md greeting hijacking
-        # every chat turn. Two-pronged kill:
-        #  (1) write setupCompletedAt so resolveWorkspaceBootstrapStatus
-        #      returns "complete" on the first branch (state file wins
-        #      over BOOTSTRAP.md presence — verified in
-        #      dist/workspace-CrmSbLX9.js:275–284 — which means even
-        #      a plugin re-creating BOOTSTRAP.md mid-run won't re-arm
-        #      the bootstrap supplement on the next turn).
-        #  (2) remove BOOTSTRAP.md so the second branch also returns
-        #      "complete" if state ever gets clobbered.
-        # Without this fix appendAgentBootstrapSystemPromptSupplement
-        # appends "## Bootstrap Pending — your first reply must follow
-        # BOOTSTRAP.md" after the systemPromptOverride on every turn,
-        # making the bot greet "Hey, I just came online" instead of
-        # answering the user.
-        mkdir -p /workspace/.openclaw
-        STATE=/workspace/.openclaw/workspace-state.json
-        if [ ! -s "$$STATE" ] || ! grep -q setupCompletedAt "$$STATE" 2>/dev/null; then
-          echo "[openclaw-init] marking workspace bootstrap as complete (Aegis demo)"
-          NOW=$$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
-          printf '{"version":1,"bootstrapSeededAt":"%s","setupCompletedAt":"%s"}\n' "$$NOW" "$$NOW" > "$$STATE"
-        fi
-        rm -f /workspace/BOOTSTRAP.md
-        exec /usr/local/bin/aegis run -- "$$@"
-      - --
+    # M37 — agent bootstrap is now declarative. Everything the prior
+    # bash-entrypoint did (seed openclaw.json, AGENTS.md, workspace-
+    # state.json, drop BOOTSTRAP.md) lives in
+    # `bundles/openclaw/bootstrap.yaml`, applied by aegis-runner BEFORE
+    # the supervised gateway is spawned. The runner reads that YAML
+    # via the AEGIS_BOOTSTRAP_CONFIG env (defined in the environment
+    # block below).
+    #
+    # Why this matters structurally: pre-M37 every new AI agent
+    # plugged into Aegis required its own bespoke entrypoint bash to
+    # populate state on a fresh container. That was the seam the v6
+    # canary outage exposed — and the seam every future enterprise
+    # integration would have hit. The bundle.yaml contract makes
+    # "wrap a new agent in Aegis" a bundle-authoring exercise rather
+    # than a code change.
+    entrypoint: ["/usr/local/bin/aegis", "run", "--"]
     # Drop --bind lan so openclaw uses the bind from openclaw.json
     # (gateway.bind=lan there). Keeping a single source of truth
     # for that knob avoids the "one says lan, the other says
@@ -350,6 +321,17 @@ services:
       AEGIS_LEDGER_TENANT: "openclaw_demo"
       AEGIS_PROXY_MANAGE: "true"
       AEGIS_PROXY_BINARY: "/usr/local/bin/aegis-proxy"
+
+      # ─ M37 — agent bootstrap contract ──────────────────────────
+      # Points the runner at this agent's bootstrap.yaml. The runner
+      # (pkg/runner/bootstrap.go) renders the declared files
+      # (openclaw.json, AGENTS.md, workspace-state.json) into the
+      # container before spawning the gateway, and runs idempotent
+      # steps (drop BOOTSTRAP.md). Replaces the legacy compose-
+      # entrypoint bash that bit us on fresh-EC2 cold-start (v6
+      # canary outage 2026-05-11 — gateway exited because
+      # config/openclaw.json.spliced wasn't on disk).
+      AEGIS_BOOTSTRAP_CONFIG: "/etc/aegis/bundle/bootstrap.yaml"
 
       # ─ OpenCLAW runtime knobs (mirrors openclaw/.env) ──────────
       GEMINI_API_KEY: "${GEMINI_API_KEY:?GEMINI_API_KEY is required — set it in .env}"
