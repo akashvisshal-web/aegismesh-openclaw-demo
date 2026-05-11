@@ -118,8 +118,15 @@ build_log=$(ec2_run "
         . 2>&1 | tail -20
 " 2>&1)
 echo "$build_log" | sed 's/^/    /'
-if ! echo "$build_log" | grep -q 'naming to '"${IMAGE_REF}\|writing image"; then
-    bad "build did not produce ${IMAGE_REF}. Last lines above; full log on EC2."
+# Verify directly via the docker daemon rather than greping build-log output
+# strings. The previous heuristic (`grep 'naming to <ref>\|writing image'`)
+# fired false negatives whenever docker switched between classic + buildkit
+# output ordering — `Successfully tagged …` matches neither pattern, so a
+# successful build was reported as "did not produce" and the script bailed
+# before push. `docker image inspect` is unambiguous: exit 0 = the daemon
+# has the image, exit 1 = it doesn't. Source-of-truth check.
+if ! ec2_run "docker image inspect ${IMAGE_REF} >/dev/null 2>&1"; then
+    bad "build did not produce ${IMAGE_REF}. Last 20 build-log lines above; full log on EC2."
 fi
 ok "image built"
 
