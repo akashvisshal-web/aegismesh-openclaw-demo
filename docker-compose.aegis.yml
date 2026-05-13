@@ -297,6 +297,17 @@ services:
       AEGIS_HTTP_PORT: "15041"
       AEGIS_ADMIN_PORT: "15040"
 
+      # Node 24's built-in fetch() uses its own bundled Mozilla CA list
+      # (144 vendored roots) and ignores /etc/ssl/certs/ca-certificates.crt
+      # where the Aegis MITM CA is appended. Point NODE_EXTRA_CA_CERTS at
+      # the CA file so Node's TLS verify passes when the proxy presents
+      # the MITM cert — without this the bot's MCP fetch__fetch fails at
+      # the TLS handshake (SELF_SIGNED_CERT_IN_CHAIN) BEFORE the request
+      # reaches cap-gate, leaving the operator looking for a non-existent
+      # proxy log line. curl is unaffected because curl reads the system
+      # trust store directly.
+      NODE_EXTRA_CA_CERTS: "/usr/local/share/ca-certificates/aegis-mitm.crt"
+
       # ─ HTTP_PROXY redirect — every outbound goes via the proxy ─
       HTTP_PROXY: "http://127.0.0.1:15041"
       http_proxy: "http://127.0.0.1:15041"
