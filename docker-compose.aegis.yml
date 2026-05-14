@@ -254,7 +254,7 @@ services:
 
       # ─ MITM CA trust + undici shim ─
       NODE_EXTRA_CA_CERTS: "/aegis/aegis-mitm.crt"
-      NODE_OPTIONS: "--require /aegis/undici-shim.js --dns-result-order=ipv4first"
+      NODE_OPTIONS: "--require /opt/aegis-shim/undici-shim.js --dns-result-order=ipv4first"
 
       # ─ Tenant / namespace (matches proxy) ─
       AEGIS_NAMESPACE: "openclaw_demo"
