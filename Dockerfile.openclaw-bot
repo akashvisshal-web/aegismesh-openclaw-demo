@@ -34,13 +34,13 @@
 # platform's aegis-proxy uses (via docker.sock) to find this
 # container and enroll its cgroup with the enforcer.
 
-# Pin upstream openclaw to a release tag (not :latest). Untagged :latest is
-# non-deterministic — when upstream drifts the gateway config schema (e.g. drops
-# systemPromptOverride support, as happened 2026-05-14), every rebuild becomes
-# a broken deploy. Operators bump this when they choose to upgrade. The value
-# can also be overridden at build via --build-arg OPENCLAW_UPSTREAM_IMAGE=...
-# (e.g. CI/CD canary tests against a newer upstream).
-ARG OPENCLAW_UPSTREAM_IMAGE=ghcr.io/openclaw/openclaw:v2026.5.12-beta.8
+# Pin upstream openclaw to an immutable digest (not :latest). The :latest tag
+# is non-deterministic — when upstream drifts the gateway config schema (e.g.
+# drops systemPromptOverride support, 2026-05-14), every rebuild becomes a
+# broken deploy. ghcr.io's docker tag namespace lags github releases so we
+# can't use the `v2026.5.x-beta.N` release tags reliably; pinning to digest
+# is the only deterministic option. Bump this knob when you upgrade upstream.
+ARG OPENCLAW_UPSTREAM_IMAGE=ghcr.io/openclaw/openclaw@sha256:1af3f457a2d5a1d210f4d95634fa5da6e23f9c0ac7b52ef4bc38e2ecf09704fd
 
 FROM ${OPENCLAW_UPSTREAM_IMAGE}
 
