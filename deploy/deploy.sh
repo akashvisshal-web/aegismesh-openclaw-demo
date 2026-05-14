@@ -184,25 +184,34 @@ if [[ -n "$unhealthy" ]]; then
     warn "continuing — services may still be starting"
 fi
 
-# ── 2. Sync (git pull, not rsync) ────────────────────────────────
+# ── 2. Sync (git fetch + checkout pinned ref) ──────────────────────
 # Single source of truth is the openclaw GitHub repo. Operator commits
-# locally → pushes → EC2 pulls. No rsync, no scp, no drift.
-say "2/7  git clone-or-pull ${OPENCLAW_REPO}@${OPENCLAW_BRANCH} → ${EC2_HOST}:${REMOTE_DIR}"
+# locally → pushes → EC2 fetches + checks out an immutable ref.
+#
+# OPENCLAW_REF accepts a TAG (recommended for prod: e.g. "v1.0.0") or
+# a branch name (e.g. "main", useful for dev). Tag is immutable — once
+# you've validated v1.0.0 in staging, prod will pull the same SHA. The
+# previous version of this script used OPENCLAW_BRANCH and did a `git
+# pull main` which silently picked up whoever pushed last between
+# stage and prod deploys.
+REF="${OPENCLAW_REF:-${OPENCLAW_BRANCH:-main}}"
+say "2/7  git fetch + checkout ${OPENCLAW_REPO}@${REF} → ${EC2_HOST}:${REMOTE_DIR}"
 ec2_run "
     set -e
     if [ -d '${REMOTE_DIR}/.git' ] && git -C '${REMOTE_DIR}' rev-parse --git-dir >/dev/null 2>&1; then
-        echo '  [openclaw] repo present; fetching ${OPENCLAW_BRANCH}'
-        git -C '${REMOTE_DIR}' fetch --quiet origin '${OPENCLAW_BRANCH}'
-        git -C '${REMOTE_DIR}' checkout --quiet '${OPENCLAW_BRANCH}'
-        git -C '${REMOTE_DIR}' pull --quiet --ff-only
+        echo '  [openclaw] repo present; fetching ${REF}'
+        git -C '${REMOTE_DIR}' fetch --quiet --tags origin
+        git -C '${REMOTE_DIR}' checkout --quiet --detach '${REF}'
     else
-        echo '  [openclaw] cloning ${OPENCLAW_REPO}@${OPENCLAW_BRANCH}'
+        echo '  [openclaw] cloning ${OPENCLAW_REPO}@${REF}'
         rm -rf '${REMOTE_DIR}'  # clear any half-rsync'd remnant from a prior deploy.sh run
-        git clone --quiet --branch '${OPENCLAW_BRANCH}' '${OPENCLAW_CLONE_URL}' '${REMOTE_DIR}'
+        git clone --quiet '${OPENCLAW_CLONE_URL}' '${REMOTE_DIR}'
+        git -C '${REMOTE_DIR}' fetch --quiet --tags origin
+        git -C '${REMOTE_DIR}' checkout --quiet --detach '${REF}'
     fi
     git -C '${REMOTE_DIR}' rev-parse --short HEAD
 "
-ok "repo synced via git"
+ok "repo synced via git (ref=${REF})"
 
 # ── 2.5. Splice config/AGENTS.md into the seed JSON ─────────────────
 # OpenCLAW only injects `/workspace/AGENTS.md` content into the LLM

@@ -317,7 +317,14 @@ services:
     healthcheck:
       # Direct probe to the WebChat listener. We're in the proxy's
       # netns so 127.0.0.1 reaches our own listener.
-      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:18789/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      # curl, not `node -e fetch`: the bot's NODE_OPTIONS shim
+      # routes every Node fetch through aegis-proxy at :15041. The
+      # proxy's capability_gate has no rule for 127.0.0.1:18789
+      # (the bot's OWN webchat port) so the healthcheck call gets
+      # denied → docker reports unhealthy even when the bot is fine.
+      # curl is a native binary, ignores NODE_OPTIONS, hits
+      # localhost directly. M38 [item 6].
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18789/healthz || exit 1"]
       interval: 10s
       timeout: 3s
       retries: 6
