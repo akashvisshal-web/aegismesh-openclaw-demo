@@ -83,6 +83,21 @@ WORKDIR /
 # resolver walks up from the script's path).
 COPY aegis/undici-shim.js /opt/aegis-shim/undici-shim.js
 
+# Bake openclaw's seed config into the image. `openclaw.json` carries
+# the gateway + LLM + MCP config; AGENTS.md carries the Aegis-aware
+# system prompt that every LLM turn should ride. We jq-splice the
+# system prompt into the json at build time so /etc/openclaw/seed.json
+# is the one self-contained artifact the runtime entrypoint cp's into
+# /root/.openclaw/openclaw.json on first boot. Without the splice the
+# bot loses its Aegis context and tool denies look mysterious to users.
+RUN command -v jq >/dev/null 2>&1 || (apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/*)
+RUN mkdir -p /etc/openclaw
+COPY config/openclaw.json /etc/openclaw/openclaw.base.json
+COPY config/AGENTS.md /etc/openclaw/AGENTS.md
+RUN jq --rawfile prompt /etc/openclaw/AGENTS.md '.gateway.systemPromptOverride = $prompt' \
+        /etc/openclaw/openclaw.base.json > /etc/openclaw/seed.json && \
+    rm -f /etc/openclaw/openclaw.base.json
+
 # Force every Node process started in this container to require the
 # shim before any user code runs. The shim is no-op if HTTPS_PROXY
 # isn't set, so this is safe in dev / wrap mode too.
