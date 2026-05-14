@@ -29,12 +29,7 @@
         "primary": "google/gemini-2.5-flash"
       },
       "thinkingDefault": "off",
-      "workspace": "/workspace",
-      "loopDetection": {
-        "enabled": true,
-        "unknownToolThreshold": 3,
-        "globalCircuitBreakerThreshold": 15
-      }
+      "workspace": "/workspace"
     },
     "list": [
       {
