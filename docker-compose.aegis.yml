@@ -212,12 +212,28 @@ services:
     # PID→agent attribution path.
     pid: "host"
 
-    # The bot is plain openclaw — its ENTRYPOINT is whatever upstream
-    # ships. Override the CMD to match what we ran in wrap mode
-    # (gateway with bind-from-config). NODE_OPTIONS=--require
-    # /aegis/undici-shim.js (set in Dockerfile.openclaw-bot) injects
-    # the shim before user code.
-    command: ["node", "/app/openclaw.mjs", "gateway"]
+    # Entrypoint: on cold-start, seed openclaw.json from the read-only
+    # seed mount into the persistent state volume, then exec the
+    # gateway. Idempotent — only seeds when /root/.openclaw/openclaw.json
+    # doesn't already exist. Without this, fresh nodes crash with
+    # "Missing config" because openclaw upstream expects its config at
+    # $OPENCLAW_HOME/openclaw.json, not /etc/openclaw/seed.json.
+    #
+    # M38 split moved away from a bundled wrap entrypoint script; this
+    # inline pattern restores seed-on-first-boot for the post-split bot.
+    # Future: `aegis bundle apply` writes this via spec.config and the
+    # entrypoint becomes unnecessary.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /root/.openclaw
+        if [ ! -f /root/.openclaw/openclaw.json ] && [ -f /etc/openclaw/seed.json ]; then
+          echo "[entrypoint] seeding /root/.openclaw/openclaw.json from /etc/openclaw/seed.json"
+          cp /etc/openclaw/seed.json /root/.openclaw/openclaw.json
+        fi
+        exec node /app/openclaw.mjs gateway
 
     env_file:
       - path: /etc/aegis/openclaw.env

@@ -58,12 +58,30 @@ USER root
 # platform compose project and externally-mounted into this bot).
 RUN mkdir -p /aegis
 
-# Copy the undici proxy shim. It runs at every Node startup (via the
-# NODE_OPTIONS=--require below) and patches the global undici
-# dispatcher to honor HTTPS_PROXY env. Idempotent + no-op when
-# HTTPS_PROXY is unset, so this is safe to keep baked into the
-# image even for non-sidecar deployments.
-COPY aegis/undici-shim.js /aegis/undici-shim.js
+# Aegis shim + deps live under /opt/aegis-shim/. We deliberately
+# DO NOT use /aegis/ for either the shim or its node_modules
+# because the platform mounts the shared `aegis-mitm-ca` named
+# volume at /aegis/ (read-only, write-once-by-proxy). That mount
+# SHADOWS any image content at /aegis/ — node_modules installed
+# there becomes invisible to require() at runtime, and the shim
+# fails with "Cannot find module 'undici'". Moving the shim out
+# of /aegis/ keeps the volume's role pure (cert distribution) and
+# the shim's deps reachable.
+#
+# Universal pattern for any tenant: each language needs a proxy-
+# aware HTTPS client (Python `requests` already honors HTTPS_PROXY,
+# Go `http.DefaultTransport` does too, Node 24 needs undici). The
+# tenant's Dockerfile owns the install location — platform only
+# dictates the CA path under /aegis/.
+RUN mkdir -p /opt/aegis-shim
+WORKDIR /opt/aegis-shim
+RUN npm init -y >/dev/null && npm install undici@7.0.0 --no-audit --no-fund 2>&1 | tail -3
+WORKDIR /
+
+# Copy the undici proxy shim into /opt/aegis-shim/ so `require('undici')`
+# resolves against /opt/aegis-shim/node_modules/undici (Node's
+# resolver walks up from the script's path).
+COPY aegis/undici-shim.js /opt/aegis-shim/undici-shim.js
 
 # Force every Node process started in this container to require the
 # shim before any user code runs. The shim is no-op if HTTPS_PROXY
@@ -73,7 +91,7 @@ COPY aegis/undici-shim.js /aegis/undici-shim.js
 # old wrap-mode env) — the DNS proxy returns A records first; this
 # stops Node libuv from preferring AAAA in environments where the
 # IPv6 path through the proxy isn't fully wired.
-ENV NODE_OPTIONS="--require /aegis/undici-shim.js --dns-result-order=ipv4first"
+ENV NODE_OPTIONS="--require /opt/aegis-shim/undici-shim.js --dns-result-order=ipv4first"
 
 # Trust the Aegis MITM CA for Node fetch's TLS handshakes to upstream
 # APIs. The file is mounted in by the platform's aegis-proxy at
