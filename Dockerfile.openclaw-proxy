@@ -1,0 +1,66 @@
+# openclaw/Dockerfile.openclaw-proxy
+# =====================================================================
+# The proxy sidecar image — aegis-proxy + dnsproxy + iptables. Based on
+# aegismesh/runner so we get all three binaries pre-built.
+#
+# This is the HEAVY HALF of the sidecar split. The other half is
+# Dockerfile.openclaw-bot. In the live deployment they run as two
+# containers in the same network namespace; the proxy is the netns
+# owner (the bot side runs `network_mode: service:openclaw-proxy`).
+#
+# What this image carries:
+#   1. aegis-proxy   — capability gate + DNS proxy + flow publisher.
+#   2. iptables      — for the :443 → :15443 REDIRECT and :53 → :5353.
+#   3. The openclaw bundle baked into /etc/aegis/bundle/ — AgentCard,
+#      rego policies, endpoints_allowed, tools_allowed.
+#   4. The runner image's awscli + docker-cli (for spire-server
+#      docker-exec during enroll) come for free.
+#
+# Why bake the bundle in (instead of bind-mounting like the wrap):
+#   - Sidecar mode means the proxy IS the only Aegis surface for this
+#     pod. The bundle is part of the proxy's "I am the openclaw proxy"
+#     identity and shouldn't drift from the image.
+#   - Bundle apply to CP is still done by the openclaw-bundle-applier
+#     one-shot service. This bake is for proxy self-discovery — the
+#     proxy reads the AgentCard at startup to learn its own
+#     EndpointsAllowed before the first CONNECT.
+#
+# The aegis-proxy binary is entirely env-driven (cmd/aegis-proxy/main.go
+# reads AEGIS_INTERCEPT_PORT, AEGIS_HTTP_PORT, AEGIS_ADMIN_PORT,
+# AEGIS_DNS_LISTEN_ADDR, AEGIS_MITM_*, AEGIS_CAPABILITY_*, etc.). It
+# does NOT take a --bundle flag; bundle apply is a separate code path
+# in the `aegis` CLI (cmd/aegis/bundle.go).
+#
+# Sidecar bootstrap (iptables REDIRECT rules, MITM CA seeding into
+# the shared volume, bot-container cgroup enrollment via docker.sock)
+# is owned by aegis-proxy itself when it sees AEGIS_BOT_CONTAINER set
+# — the parallel agent landing the proxy-side changes implements those
+# in pkg/proxy/. Compose wires the necessary mounts + envs (see
+# docker-compose.aegis.yml).
+
+ARG ECR_REGISTRY=760944857843.dkr.ecr.ap-south-1.amazonaws.com
+ARG AEGIS_TAG=0.7.43
+
+FROM ${ECR_REGISTRY}/aegismesh/runner:${AEGIS_TAG}
+
+# Aegis sidecar topology marker. Operators can run
+# `docker ps --filter label=com.aegis.proxy=openclaw` to find this
+# container.
+LABEL com.aegis.proxy=openclaw \
+      org.opencontainers.image.title="OpenCLAW (Aegis proxy sidecar)" \
+      org.opencontainers.image.description="aegis-proxy + dnsproxy + iptables sidecar for openclaw-bot" \
+      com.aegis.bundle="/etc/aegis/bundle" \
+      com.aegis.runner-tag="${AEGIS_TAG}"
+
+# Bake the openclaw bundle into /etc/aegis/bundle/. The proxy reads
+# its AgentCard (aegis-agent.yaml) at startup to learn the agent's
+# EndpointsAllowed; the rego policies are pushed to CP/OPA by the
+# separate openclaw-bundle-applier one-shot at compose-up time.
+COPY bundles/openclaw /etc/aegis/bundle/
+
+# aegis-proxy binary entrypoint. No flag arguments — the binary reads
+# its entire configuration from env (cmd/aegis-proxy/main.go:parseFlags
+# every flag is mirrored from a corresponding AEGIS_* env var). Compose
+# supplies the env block; bot-discovery + iptables setup are handled
+# inside the binary when AEGIS_BOT_CONTAINER is set.
+ENTRYPOINT ["/usr/local/bin/aegis-proxy"]

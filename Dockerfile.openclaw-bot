@@ -1,0 +1,107 @@
+# openclaw/Dockerfile.openclaw-bot
+# =====================================================================
+# The bot image — Node 24 + openclaw upstream + an undici-shim that
+# forces fetch() to honor HTTPS_PROXY + MITM CA trust.
+#
+# This is the LEAN HALF of the sidecar split. The other half is
+# Dockerfile.openclaw-proxy. In the live deployment they run as two
+# Docker containers in the same network namespace
+# (network_mode: service:openclaw-proxy on the bot side), so all
+# outbound traffic from this container hits the proxy on 127.0.0.1.
+#
+# What this image carries:
+#   1. OpenCLAW upstream runtime (Node 24 + openclaw + MCP servers
+#      come from ghcr.io/openclaw/openclaw:latest).
+#   2. /aegis/undici-shim.js — Node fetch global-dispatcher patch.
+#      Node 24's built-in fetch ignores HTTPS_PROXY; the shim flips
+#      a ProxyAgent into setGlobalDispatcher at every Node start.
+#   3. MITM CA wiring (NODE_EXTRA_CA_CERTS) — the proxy sidecar
+#      writes /aegis/aegis-mitm.crt into a shared volume at boot.
+#   4. HTTPS_PROXY / HTTP_PROXY / NO_PROXY envs — non-fetch HTTP
+#      clients in npm, pnpm, curl, python honor these.
+#
+# What this image DOES NOT carry (compared to the old wrap-mode
+# Dockerfile.openclaw):
+#   - No aegis CLI, no aegis-proxy, no secretsctl.
+#   - No iptables / iproute2 — bot doesn't write firewall rules.
+#   - No NET_ADMIN cap (set in compose).
+#   - No `aegis run` ENTRYPOINT — bot runs upstream openclaw directly.
+#
+# The `com.aegis.bot=openclaw` label is the discovery handle the
+# proxy sidecar uses (via docker.sock) to find this container and
+# enroll its cgroup with the enforcer.
+
+ARG OPENCLAW_UPSTREAM_IMAGE=ghcr.io/openclaw/openclaw:latest
+
+FROM ${OPENCLAW_UPSTREAM_IMAGE}
+
+# Aegis sidecar topology marker. Proxy discovers us by this label
+# (via docker API filter `label=com.aegis.bot=openclaw`). Without it
+# the proxy can't enroll our cgroup with the enforcer and the kernel
+# BPF gate runs with no PID→agent mapping for this container.
+LABEL com.aegis.bot=openclaw \
+      org.opencontainers.image.title="OpenCLAW (Aegis bot)" \
+      org.opencontainers.image.description="OpenCLAW bot — sidecar-mode Aegis Mesh deployment" \
+      org.opencontainers.image.source="https://github.com/openclaw/openclaw"
+
+# Switch to root for the small amount of provisioning we do below.
+# Upstream openclaw runs as uid 1000 (`node`); compose-level `user:`
+# can override at runtime.
+USER root
+
+# Provision the directory where the MITM CA file lands at runtime.
+# The proxy sidecar writes /aegis/aegis-mitm.crt into a shared
+# volume at boot (named volume `aegis-mitm-ca` mounted on both
+# containers).
+RUN mkdir -p /aegis
+
+# Copy the undici proxy shim. It runs at every Node startup (via the
+# NODE_OPTIONS=--require below) and patches the global undici
+# dispatcher to honor HTTPS_PROXY env. Idempotent + no-op when
+# HTTPS_PROXY is unset, so this is safe to keep baked into the
+# image even for non-sidecar deployments.
+COPY aegis/undici-shim.js /aegis/undici-shim.js
+
+# Force every Node process started in this container to require the
+# shim before any user code runs. The shim is no-op if HTTPS_PROXY
+# isn't set, so this is safe in dev / wrap mode too.
+#
+# Also keep --dns-result-order=ipv4first (carried forward from the
+# old wrap-mode env) — the DNS proxy returns A records first; this
+# stops Node libuv from preferring AAAA in environments where the
+# IPv6 path through the proxy isn't fully wired.
+ENV NODE_OPTIONS="--require /aegis/undici-shim.js --dns-result-order=ipv4first"
+
+# Trust the Aegis MITM CA for Node fetch's TLS handshakes to upstream
+# APIs. The file is mounted in by the proxy sidecar at runtime via
+# the shared `aegis-mitm-ca` volume.
+#
+# Why: Node 24's built-in fetch (undici under the hood) uses its own
+# vendored Mozilla CA list and ignores /etc/ssl/certs. Without
+# NODE_EXTRA_CA_CERTS the proxy's MITM cert chain fails verify with
+# SELF_SIGNED_CERT_IN_CHAIN BEFORE the request reaches cap-gate —
+# leaving operators chasing a missing proxy log line.
+ENV NODE_EXTRA_CA_CERTS=/aegis/aegis-mitm.crt
+
+# Route HTTP/HTTPS clients through the proxy sidecar via shared
+# netns localhost. Most Node libs (axios, http.Agent, undici without
+# the shim) and curl/python/pnpm honor these envs by default. The
+# shim above handles Node fetch.
+ENV HTTPS_PROXY=http://127.0.0.1:15041 \
+    https_proxy=http://127.0.0.1:15041 \
+    HTTP_PROXY=http://127.0.0.1:15041 \
+    http_proxy=http://127.0.0.1:15041 \
+    NO_PROXY=localhost,127.0.0.1 \
+    no_proxy=localhost,127.0.0.1
+
+# npm/pnpm-specific keys — the upstream openclaw image explicitly
+# blanks HTTP_PROXY/HTTPS_PROXY in its child env, so the npm-specific
+# config keys (which it doesn't touch) are the reliable path for
+# CONNECT registry.npmjs.org to flow through aegis-proxy.
+ENV npm_config_https_proxy=http://127.0.0.1:15041 \
+    npm_config_proxy=http://127.0.0.1:15041
+
+# Inherit ENTRYPOINT / CMD from the upstream openclaw image. The bot
+# runs `node /app/openclaw.mjs gateway` (or whatever the upstream
+# tag defines as its CMD); we just inject the shim via NODE_OPTIONS
+# and rely on the shared netns to push traffic through the proxy.

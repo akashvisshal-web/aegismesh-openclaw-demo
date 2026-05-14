@@ -61,7 +61,10 @@ load_env
 # GEMINI_API_KEY is no longer required on the operator's Mac — it's
 # read from /etc/aegis/openclaw.env on the EC2 by docker compose at
 # `up` time. Keeping the name as a documented env on the EC2.
-require_env AWS_REGION AWS_ACCOUNT AEGIS_TAG OPENCLAW_AEGIS_TAG \
+# arch/all-four sidecar split: OPENCLAW_AEGIS_TAG is replaced by
+# the two-image-tag pair (bot + proxy). See .env.example for the
+# rationale.
+require_env AWS_REGION AWS_ACCOUNT AEGIS_TAG OPENCLAW_BOT_TAG OPENCLAW_PROXY_TAG \
             EC2_HOST EC2_SSH_USER EC2_SSH_KEY \
             OPENCLAW_REPO OPENCLAW_BRANCH OPENCLAW_CLONE_URL
 derive_ecr_registry
@@ -90,8 +93,8 @@ ok "CP URL: ${CP_URL_REMOTE}"
 # ── 1. Pre-flight ────────────────────────────────────────────────
 say "1/7  pre-flight"
 
-# 1a-pre. Disk-space gate. Each openclaw-aegis pull is ~3.6 GB and
-# the node accumulates one per deploy; on a 29 GB root volume the
+# 1a-pre. Disk-space gate. The bot+proxy pulls together are ~3-4 GB
+# and the node accumulates one per deploy; on a 29 GB root volume the
 # disk fills after ~6 deploys, and we'd rather refuse here than
 # discover later that spire-server's sqlite hit ENOSPC during
 # agent SVID rotation (spire-agent then crashes + every cached
@@ -99,25 +102,31 @@ say "1/7  pre-flight"
 disk_free_gb=$(ec2_run "df -BG / | awk 'NR==2 {gsub(/G/,\"\",\$4); print \$4+0}'")
 if (( disk_free_gb < 8 )); then
     bad "Only ${disk_free_gb} GB free on / at ${EC2_HOST} — need at least 8 GB.
-    The openclaw-aegis pull is ~3.6 GB and the deploy will fail or
+    The combined bot+proxy pull is ~3-4 GB and the deploy will fail or
     silently fill the disk. Recommended: ssh ${EC2_HOST} and run
         docker image prune -a --filter 'until=24h'
     to reclaim stale builds, then re-run this script."
 fi
 ok "disk: ${disk_free_gb} GB free on /"
 
-# 1a. openclaw-aegis image exists in ECR (Phase 8 must have shipped).
-openclaw_image="${ECR_REGISTRY}/openclaw/openclaw-aegis:${OPENCLAW_AEGIS_TAG}"
-if ! aws ecr describe-images \
-        --region "$AWS_REGION" \
-        --repository-name "openclaw/openclaw-aegis" \
-        --image-ids "imageTag=${OPENCLAW_AEGIS_TAG}" \
-        --query 'imageDetails[0].imageDigest' \
-        --output text >/dev/null 2>&1; then
-    bad "openclaw-aegis:${OPENCLAW_AEGIS_TAG} not found in ECR.
-    Run Phase 8 to build + push it before deploying."
-fi
-ok "openclaw-aegis:${OPENCLAW_AEGIS_TAG} present in ECR"
+# 1a. Both sidecar-split images exist in ECR. The bot + proxy version
+# independently — verify both.
+bot_image="${ECR_REGISTRY}/openclaw/openclaw-bot:${OPENCLAW_BOT_TAG}"
+proxy_image="${ECR_REGISTRY}/openclaw/openclaw-proxy:${OPENCLAW_PROXY_TAG}"
+for pair in "openclaw/openclaw-bot|${OPENCLAW_BOT_TAG}" "openclaw/openclaw-proxy|${OPENCLAW_PROXY_TAG}"; do
+    repo="${pair%%|*}"
+    tag="${pair##*|}"
+    if ! aws ecr describe-images \
+            --region "$AWS_REGION" \
+            --repository-name "${repo}" \
+            --image-ids "imageTag=${tag}" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text >/dev/null 2>&1; then
+        bad "${repo}:${tag} not found in ECR.
+    Run ./scripts/build-and-push-openclaw.sh before deploying."
+    fi
+    ok "${repo}:${tag} present in ECR"
+done
 
 # 1b. Platform compose project is up + healthy on EC2.
 platform_status=$(ec2_run "
@@ -247,7 +256,8 @@ ec2_run "
         echo 'Drop it once during host provisioning. Required keys:' >&2
         echo '  GEMINI_API_KEY=...' >&2
         echo '  AEGIS_TAG=...' >&2
-        echo '  OPENCLAW_AEGIS_TAG=...' >&2
+        echo '  OPENCLAW_BOT_TAG=...' >&2
+        echo '  OPENCLAW_PROXY_TAG=...' >&2
         echo 'Recommended: sudo install -m 0640 -o root -g ubuntu /dev/stdin ${HOST_ENV_FILE} <<EOF' >&2
         exit 1
     fi

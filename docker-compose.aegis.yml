@@ -1,9 +1,9 @@
 # openclaw/docker-compose.aegis.yml
 # =====================================================================
 # Agent overlay — wraps OpenCLAW into an *already-running* Aegis Mesh
-# platform. This compose adds ONE service (the wrapped openclaw
-# container) and joins the external network + UDS volumes published
-# by the platform compose project.
+# platform. This compose adds THREE services (bundle-applier one-shot,
+# openclaw-proxy sidecar, openclaw bot) and joins the external network
+# + UDS volumes published by the platform compose project.
 #
 # This is NOT a standalone stack. The platform — postgres, opa,
 # spire-server, spire-agent, control-plane, aegis-enforcer,
@@ -12,23 +12,42 @@
 # `aegis platform up`. New agents (fintech-loan-bot, wealth-mgmt-bot,
 # … and now openclaw) attach as overlays.
 #
-# Registration flow on `docker compose up openclaw`:
-#   1. The container's entrypoint is `aegis run -- node /app/openclaw.mjs`
-#   2. `aegis run` calls `aegis bundle apply /etc/aegis/bundle/`, which
-#      POSTs to control-plane:
-#        - /api/v1/agents?upsert=true   ← AgentCard
-#        - /api/v1/opa/policies         ← each rego file
-#      The CP idempotently creates the SPIRE workload entry by docker-
-#      execing into spire-server (pkg/spire/registrar.go).
-#   3. `aegis run` sets up iptables :443 → :15443 (NET_ADMIN cap),
-#      spawns aegis-proxy, then exec's `node /app/openclaw.mjs`.
+# ── Sidecar split (Phase: arch/all-four — 2026-05-14) ────────────
 #
-# Run this from the openclaw folder:
-#     ./deploy/deploy.sh           # Phase 6 — wraps `docker compose up`
+# Previously openclaw ran in "wrap mode": a single container with
+# node + aegis-proxy sharing a cgroup. That sharing meant the kernel
+# BPF gate (bpf_get_current_cgroup_id) couldn't distinguish bot
+# traffic from proxy traffic — leaving a "shared-IP leak" where the
+# bot's cgroup had kernel-level permission to dial upstreams
+# directly, with only iptables REDIRECT to route traffic through the
+# proxy.
+#
+# The split puts bot and proxy in two containers in the same netns:
+#
+#   openclaw-proxy (netns owner)
+#     ├─ aegis-proxy on :15041 (HTTPS_PROXY) + :15040 (admin)
+#     ├─ dnsproxy on 127.0.0.1:5353
+#     ├─ NET_ADMIN cap (writes iptables in shared netns)
+#     ├─ docker.sock RO (discovers openclaw bot by label)
+#     ├─ /aegis-mitm-ca volume (writes CA file for bot to trust)
+#     └─ port 18789 published (the bot listens here; netns sharing
+#        means the bot's listener appears on the proxy's container IP)
+#
+#   openclaw (the bot — network_mode: service:openclaw-proxy)
+#     ├─ node /app/openclaw.mjs gateway (plain upstream openclaw)
+#     ├─ NODE_OPTIONS=--require /aegis/undici-shim.js
+#     ├─ HTTPS_PROXY=http://127.0.0.1:15041 → routes to proxy
+#     ├─ NODE_EXTRA_CA_CERTS=/aegis/aegis-mitm.crt (shared volume)
+#     ├─ cap_drop ALL — no NET_ADMIN, no iptables, no aegis CLI
+#     └─ label com.aegis.bot=openclaw (proxy discovers us by this)
+#
+# Now the bot's cgroup ID is distinct, the proxy enrolls the bot's
+# cgroup with the enforcer, and kernel BPF can attribute every dial
+# to the correct agent.
 #
 # Pre-flight (handled by deploy.sh):
-#   · scripts/verify-aegis-images.sh — ensure the openclaw-aegis image
-#     and (for posterity) the 8 platform images exist in ECR.
+#   · scripts/verify-aegis-images.sh — ensure the new images
+#     (openclaw/openclaw-bot, openclaw/openclaw-proxy) exist in ECR.
 #   · scripts/ecr-login.sh REMOTE=1 — make sure EC2 can pull.
 #   · Confirm the platform compose project is up and healthy.
 
@@ -36,61 +55,18 @@ services:
   # ── bundle-applier (rearch-5 follow-up A) ──────────────────────────
   # One-shot init container — pushes the AgentCard + 4 rego policies to
   # the control-plane on every `docker compose up --force-recreate`.
-  # The main `openclaw` service has `depends_on: bundle-applier:
-  # condition: service_completed_successfully`, so the apply runs first
-  # and the openclaw container only starts after it exits 0.
+  # Both openclaw-proxy and openclaw bot depend on this completing
+  # successfully so CP/OPA always have the current bundle.
   #
-  # Architectural rationale: previously `aegis bundle apply` was an
-  # operator-run step (deploy.sh step 6) that lived OUTSIDE compose.
-  # Container restarts via `docker compose up --force-recreate`
-  # (e.g. after an EC2 reboot, image bump, or `aegis platform up`)
-  # bypassed the apply step and left OPA holding the prior bundle
-  # (or, after `aegis platform down/up` cycles, no bundle at all —
-  # which is what the rearch-5 validation hit: dnsproxy denies every
-  # public lookup including the LLM endpoint).
-  #
-  # 10 evals on placement (winner = #5 — compose-level
-  # service_completed_successfully):
-  #
-  #  1. CP-side filesystem watcher on bundles/ → reject; couples CP to
-  #     filesystem layout, doesn't help when bundle is mounted into a
-  #     different container's namespace.
-  #  2. CP-side bundle reconciler (every N seconds) → reject; polling
-  #     loop with no event source is wasted cycles + adds drift window.
-  #  3. Init-container in compose `aegis bundle apply` exits 0 →
-  #     identical to #5 mechanically; #5 is the canonical compose
-  #     spelling.
-  #  4. Sidecar daemon subscribing to inotify → reject; same problem
-  #     as #1 plus sidecar lifecycle complexity.
-  #  5. compose `depends_on: condition: service_completed_successfully`
-  #     on a one-shot bundle-applier service → WINNER. Compose-native,
-  #     deterministic, runs on every `up --force-recreate`, exits 0
-  #     blocks the dependent service start, no daemon-process to
-  #     babysit.
-  #  6. Make `aegis platform up` call `bundle apply` automatically →
-  #     reject; bundle-apply is a per-agent action, `platform up` is a
-  #     per-host action, conflating them couples agent registration to
-  #     platform topology.
-  #  7. Bake the apply into the runner image's entrypoint → reject;
-  #     entrypoint is per-process, not per-stack — would force every
-  #     openclaw container restart to re-apply, even when the bundle
-  #     hasn't changed (and would crash the proxy at startup if the CP
-  #     was momentarily unreachable).
-  #  8. Docker healthcheck gating readiness on bundle-applied → reject;
-  #     `depends_on: condition: service_healthy` tied to in-process
-  #     state-flag would conflate "bundle pushed" with "agent healthy",
-  #     making bundle re-applies require restart.
-  #  9. Postgres trigger on agent_cards table → reject; tightly couples
-  #     bundle staging to the audit DB schema.
-  # 10. SystemD `Wants=` ordering → reject; we're in compose, not
-  #     systemd; equivalent compose primitive is exactly #5.
-  #
-  # The applier mounts the SAME bundle volume the main openclaw
-  # container does (./bundles/openclaw:/etc/aegis/bundle:ro), reaches
-  # the CP through the platform's docker-bridge alias `control-plane`
-  # OR cross-host via ${AEGIS_CORE_HOST} from /etc/aegis/node.env.
+  # Why this is a separate service: bundle apply is a one-shot per-
+  # agent action; the proxy + bot are long-running. Putting apply in
+  # the proxy entrypoint would force every restart to re-apply (slow
+  # + flaky if CP is briefly unreachable) and would crash the proxy
+  # on a transient CP outage. Compose's
+  # `service_completed_successfully` blocks dependents until apply
+  # exits 0 cleanly.
   openclaw-bundle-applier:
-    image: ${ECR_REGISTRY:-760944857843.dkr.ecr.ap-south-1.amazonaws.com}/aegismesh/runner:${AEGIS_TAG:-0.7.5}
+    image: ${ECR_REGISTRY:-760944857843.dkr.ecr.ap-south-1.amazonaws.com}/aegismesh/runner:${AEGIS_TAG:-0.7.43}
     container_name: openclaw-bundle-applier
     restart: "no"  # one-shot
     labels:
@@ -101,31 +77,14 @@ services:
     env_file:
       - path: /etc/aegis/openclaw.env
         required: false
-      # node.env on multi-node: provides AEGIS_CORE_HOST + AEGIS_CP_HTTP_PORT
-      # so the applier can reach the cross-host CP without hardcoded IPs.
       - path: /etc/aegis/node.env
         required: false
     environment:
-      # The aegis CLI reads AEGIS_CP_HTTP (cmd/aegis/bundle.go:139); pass
-      # both AEGIS_CP_URL (used elsewhere) and AEGIS_CP_HTTP for belt-and-
-      # braces. Falls back to the docker DNS name `control-plane` when
-      # the EC2 doesn't have node.env (combined-mode dev).
       AEGIS_CP_HTTP: "http://${AEGIS_CORE_HOST:-control-plane}:${AEGIS_CP_HTTP_PORT:-18080}"
       AEGIS_CP_URL:  "http://${AEGIS_CORE_HOST:-control-plane}:${AEGIS_CP_HTTP_PORT:-18080}"
     volumes:
-      # Same bundle dir as the main openclaw service. Read-only — the
-      # applier never writes here.
       - ./bundles/openclaw:/etc/aegis/bundle:ro
-      # docker.sock so spire-server entry-create (called transitively by
-      # the CP's spire-registrar) can docker-exec into spire-server. Same
-      # mount as the original deploy.sh step 6 had.
       - /var/run/docker.sock:/var/run/docker.sock
-    # Wait for the CP HTTP endpoint to be reachable before applying. The
-    # CP's docker-bridge alias `control-plane` is published by the
-    # platform compose project; on cross-host setups (openclaw node →
-    # core EC2) the publish is at ${AEGIS_CORE_HOST}:18080. Either way
-    # we curl /health before the apply to fail fast on a misconfigured
-    # platform stack rather than silently succeeding with empty rego.
     entrypoint:
       - /bin/sh
       - -c
@@ -147,303 +106,335 @@ services:
         echo "[bundle-applier] aegis bundle apply --control-plane $$CP_URL /etc/aegis/bundle/"
         exec /usr/local/bin/aegis bundle apply --control-plane "$$CP_URL" /etc/aegis/bundle/
 
-  openclaw:
-    # Built + pushed by Phase 8 (deferred — review Dockerfile.openclaw
-    # in Phase 7 first). Until that's done, `docker compose up` will
-    # fail to pull this image — the rest of the file is reviewable.
-    image: ${ECR_REGISTRY:-760944857843.dkr.ecr.ap-south-1.amazonaws.com}/openclaw/openclaw-aegis:${OPENCLAW_AEGIS_TAG:-0.1.0}
-    container_name: openclaw
+  # ── openclaw-proxy (sidecar split — the netns owner) ────────────
+  #
+  # Carries aegis-proxy + dnsproxy + iptables. Has NET_ADMIN (writes
+  # iptables in the shared netns) and reads docker.sock RO (so it can
+  # discover the bot container by `com.aegis.bot=openclaw` label and
+  # enroll its cgroup with the enforcer).
+  #
+  # The 18789 port published here is the BOT's WebChat listener —
+  # netns sharing means the bot's listener appears on this container's
+  # IP. We publish on the proxy side so the bot side can use
+  # `network_mode: service:openclaw-proxy` (which forbids its own
+  # `ports:` block, since the netns is shared).
+  openclaw-proxy:
+    image: ${ECR_REGISTRY:-760944857843.dkr.ecr.ap-south-1.amazonaws.com}/openclaw/openclaw-proxy:${OPENCLAW_PROXY_TAG:-0.2.0}
+    container_name: openclaw-proxy
     labels:
       com.aegis.demo: "openclaw"
-      com.aegis.demo.target: "bounty"
-    # rearch-5 follow-up A — wait for the one-shot applier to have
-    # pushed the AgentCard + rego to the CP/OPA before openclaw boots.
-    # `service_completed_successfully` blocks if the applier exits non-
-    # zero (CP unreachable, bundle malformed, etc.) so we never start
-    # openclaw on top of an empty / stale OPA policy store.
+      com.aegis.demo.role: "proxy-sidecar"
+      com.aegis.proxy: "openclaw"
+    restart: unless-stopped
     depends_on:
       openclaw-bundle-applier:
         condition: service_completed_successfully
 
-    # Root because aegis run writes iptables rules; the runner drops
-    # the inner `node /app/openclaw.mjs` to a non-root uid (1337) via
-    # AEGIS_PROXY_UID below.
+    # NET_ADMIN — required to write iptables :443→:15443 + :53→:5353
+    # REDIRECT rules in the shared netns. user 0:0 because iptables
+    # syscalls require CAP_NET_ADMIN which is only granted to UID 0
+    # in Docker's default cap model.
     user: "0:0"
     cap_add:
       - NET_ADMIN
 
-    # IPv6 Step 2 (2026-05-12): v6 is now enabled at every layer —
-    # AWS VPC has a v6 CIDR + IGW v6 route; the aegis-full docker
-    # bridge has enable_ipv6:true + ULA subnet fd00:aeae:1::/64; the
-    # runtime is in AEGIS_IPV6_MODE=dual_stack. The earlier
-    # `disable_ipv6: 1` sysctl block forced the container netns to
-    # v4-only — that was the Step-1 workaround when the AWS subnet
-    # had no v6 CIDR. Removing it lets glibc resolve AAAA and the
-    # proxy's mode-aware dialer try the v6 connect, which is the
-    # whole point of the v6 BPF socket_connect_v6 hook.
+    # Same kernel as the running aegis-enforcer/aegis-sensor — required
+    # so the dnsproxy + flow publisher can read /proc/self/cgroup to
+    # publish allow-flow rows from the PROXY's cgroup (not the host's
+    # init cgroup, which would be ambiguous on multi-tenant nodes).
+    pid: "host"
 
-    # Image ENTRYPOINT is `["/usr/local/bin/aegis","run","--"]` and CMD
-    # is `["node","/app/openclaw.mjs","gateway","--bind","lan"]`. We
-    # override the ENTRYPOINT to insert a one-shot config-seed step
-    # before aegis run takes over.
-    #
-    # WHY: openclaw can't have its config bind-mounted as a single
-    # file — it persists writes via tmp+rename, which docker file
-    # binds reject with EBUSY. So we mount the config as
-    # /etc/openclaw/seed.json:ro and cp it into the writable
-    # named volume (/root/.openclaw) on first boot. Subsequent
-    # restarts skip the seed step (file already there) and let
-    # openclaw rewrite the file freely. The argv after `--` is
-    # whatever `command:` below resolves to. The `--` shell-arg
-    # token at the bottom of the entrypoint list becomes $0 inside
-    # the bash script, so $@ gets exactly the compose `command:`.
-    # M37 — agent bootstrap is now declarative. Everything the prior
-    # bash-entrypoint did (seed openclaw.json, AGENTS.md, workspace-
-    # state.json, drop BOOTSTRAP.md) lives in
-    # `bundles/openclaw/bootstrap.yaml`, applied by aegis-runner BEFORE
-    # the supervised gateway is spawned. The runner reads that YAML
-    # via the AEGIS_BOOTSTRAP_CONFIG env (defined in the environment
-    # block below).
-    #
-    # Why this matters structurally: pre-M37 every new AI agent
-    # plugged into Aegis required its own bespoke entrypoint bash to
-    # populate state on a fresh container. That was the seam the v6
-    # canary outage exposed — and the seam every future enterprise
-    # integration would have hit. The bundle.yaml contract makes
-    # "wrap a new agent in Aegis" a bundle-authoring exercise rather
-    # than a code change.
-    entrypoint: ["/usr/local/bin/aegis", "run", "--"]
-    # Drop --bind lan so openclaw uses the bind from openclaw.json
-    # (gateway.bind=lan there). Keeping a single source of truth
-    # for that knob avoids the "one says lan, the other says
-    # localhost" drift class.
-    command: ["node", "/app/openclaw.mjs", "gateway"]
-
-    # G5 (arch/all-four) — pin the host-local secrets file so docker
-    # compose loads ${AEGIS_CORE_HOST}, ${AEGIS_CP_HTTP_PORT}, and the
-    # other interpolation vars on every recreate without the operator
-    # having to `set -a; source /etc/aegis/openclaw.env` first. The
-    # `required: false` form keeps local dev (where the file isn't
-    # present) working — compose silently skips missing optional env
-    # files. On EC2 the file is dropped by deploy/host-openclaw.env
-    # provisioning (mode 0640 root:ubuntu).
     env_file:
       - path: /etc/aegis/openclaw.env
         required: false
-
-    # Same kernel as the running aegis-enforcer/aegis-sensor — required
-    # for kernel-attested PID→agent attribution and uprobe visibility.
-    pid: "host"
+      - path: /etc/aegis/node.env
+        required: false
 
     ports:
-      - "18789:18789"            # WebChat UI exposed on host
+      # WebChat UI listener — owned by the BOT but published here
+      # because the bot uses `network_mode: service:openclaw-proxy`
+      # (netns shared = compose forbids per-container ports on the
+      # joiner side).
+      - "18789:18789"
 
     environment:
-      # ─ Agent identity (mirrors bundles/openclaw/aegis-agent.yaml) ─
+      # ─ Agent identity ─
+      # The proxy stamps every audit row with this identity. Must
+      # match bundles/openclaw/aegis-agent.yaml `name:` so the
+      # AgentRegistry on the CP side resolves us correctly.
       AEGIS_AGENT_NAME: "openclaw"
+      AEGIS_AGENT_ID:   "openclaw"
       AEGIS_AGENT_DISPLAY: "OpenCLAW Assistant"
       AEGIS_AGENT_ROLE: "personal-assistant"
       AEGIS_AGENT_SPIFFE_ID: "spiffe://aegis.local/openclaw/assistant"
-      # Cross-host: openclaw runs on its own EC2; the platform (CP, OPA,
-      # semantic-firewall) lives on a separate core EC2. ${AEGIS_CORE_HOST}
-      # comes from /etc/aegis/node.env (written by `aegis cloud aws launch
-      # --role node`). The CP exposes 18080 (HTTP) and 50051 (gRPC) cross-host.
+
+      # ─ Sidecar discovery (the key sidecar-mode env) ─
+      # The proxy reads this and uses docker.sock to find the bot
+      # container by `label=com.aegis.bot=<value>`, then enrolls its
+      # cgroup with the enforcer. Without this the kernel BPF gate has
+      # no PID→agent mapping for the bot's container.
+      AEGIS_BOT_CONTAINER: "openclaw"
+
+      # Strict mode — the bot's cgroup gets no kernel allowed_flows;
+      # everything funnels through this proxy's cgroup. This is the
+      # whole point of the split (close the wrap's shared-IP leak).
+      AEGIS_BOT_STRICT_MODE: "true"
+
+      # dnsproxy publish target — in sidecar mode the dnsproxy resolves
+      # for the bot but its /flow/allow rows are published to the
+      # PROXY's cgroup (the only cgroup with kernel-level egress
+      # permission). `proxy_only` opts into that behavior.
+      AEGIS_DNSPROXY_PUBLISH_TARGET: "proxy_only"
+
+      # docker.sock socket path — explicit so the proxy doesn't need
+      # to fall back on hardcoded /var/run/docker.sock probing.
+      DOCKER_HOST: "unix:///var/run/docker.sock"
+
+      # ─ Control-plane wiring (cross-host) ─
       AEGIS_CP_URL: "http://${AEGIS_CORE_HOST:-control-plane}:${AEGIS_CP_HTTP_PORT:-18080}"
       AEGIS_CONTROL_PLANE: "${AEGIS_CORE_HOST:-control-plane}:${AEGIS_CP_GRPC_PORT:-50051}"
       AEGIS_ENFORCER_ADMIN_SOCKET: "/run/aegis-enforcer/admin.sock"
       AEGIS_ENROLL_ENFORCER: "true"
-      AEGIS_EXEC_ID: "openclaw-local"
-      # mTLS on — proxy presents a SPIFFE SVID to the CP. Requires the
-      # SPIRE workload entry to be registered for our SPIFFE ID
-      # (deploy.sh step 6 mounts /var/run/docker.sock so spire-server
-      # entry-create can run from the bundle-apply runner).
+      AEGIS_EXEC_ID: "openclaw-proxy-local"
+
+      # ─ Tenant / namespace ─
+      AEGIS_NAMESPACE: "openclaw_demo"
+      AEGIS_LEDGER_TENANT: "openclaw_demo"
+
+      # ─ mTLS (SPIRE-issued SVID for upstream calls) ─
       AEGIS_MTLS_ENABLED: "true"
 
-      # ─ DNS + MITM proxy (the egress lock) ──────────────────────
+      # ─ IPv6 mode (matches platform-side enforcer) ─
+      AEGIS_IPV6_MODE: "dual_stack"
+
+      # ─ DNS proxy ─
       AEGIS_DNS_PROXY: "true"
       AEGIS_DNS_ENABLED: "true"
       AEGIS_DNS_LISTEN_ADDR: "127.0.0.1:5353"
+
+      # ─ MITM intercept (writes CA into shared volume) ─
       AEGIS_NETWORK_CAPTURE: "true"
       AEGIS_MITM_ENABLED: "true"
       AEGIS_MITM_CA_BOOTSTRAP: "true"
+      AEGIS_MITM_CA_CERT: "/aegis-mitm-ca/aegis-mitm.crt"
+      AEGIS_MITM_CA_KEY:  "/aegis-mitm-ca/aegis-mitm.key"
       AEGIS_MITM_INSECURE_SKIP_UPSTREAM: "true"
       AEGIS_INTERCEPT_PORT: "15443"
 
-      # ─ Semantic firewall wire ──────────────────────────────────
-      # Tier-1 in-process; Tier-2 over the platform's
-      # semantic-firewall service (resolved by name on aegis-full).
+      # ─ Proxy listener ports (env-driven; see cmd/aegis-proxy/main.go) ─
+      AEGIS_HTTP_PORT: "15041"
+      AEGIS_ADMIN_PORT: "15040"
+      AEGIS_GRPC_PORT: "15042"
+
+      # ─ Semantic firewall ─
       AEGIS_FIREWALL_ENABLED: "true"
       AEGIS_FIREWALL_HOSTS: "generativelanguage.googleapis.com"
-      # G4 (arch/all-four) — Tier 2 lives on the core EC2. The
-      # cross-host firewall publishes on host port 18088 (docker maps
-      # container :8088 → host :18088 in the platform's compose); the
-      # bare 8088 is only reachable from peers on the same docker
-      # bridge. Default to the cross-host port so combined-mode
-      # operators only need to override when running everything on a
-      # single host. fail_closed=false means Tier 1 (in-process Go
-      # regex) still runs and traffic isn't blocked even if Tier 2 is
-      # unreachable.
       AEGIS_FIREWALL_TIER2_URL: "http://${AEGIS_CORE_HOST:-semantic-firewall}:${AEGIS_TIER2_PORT:-18088}"
       AEGIS_FIREWALL_MODE: "enforce"
       AEGIS_FIREWALL_FAIL_CLOSED: "false"
       AEGIS_FIREWALL_CP_URL: "http://${AEGIS_CORE_HOST:-control-plane}:${AEGIS_CP_HTTP_PORT:-18080}"
 
-      # ─ Capability gate (URL+method ACL from AgentCard) ─────────
+      # ─ Capability gate ─
       AEGIS_CAPABILITY_ENABLED: "true"
+      AEGIS_CAPABILITY_CP_URL: "http://${AEGIS_CORE_HOST:-control-plane}:${AEGIS_CP_HTTP_PORT:-18080}"
       AEGIS_OPA_ADDRESS: "${AEGIS_CORE_HOST:-opa}:${AEGIS_OPA_PORT:-8181}"
-      AEGIS_PROXY_UID: "1337"
-      AEGIS_PROXY_HTTP_URL: "http://127.0.0.1:15041"
-      AEGIS_PROXY_ADMIN_URL: "http://127.0.0.1:15040"
-      AEGIS_HTTP_PORT: "15041"
-      AEGIS_ADMIN_PORT: "15040"
 
-      # Node 24's built-in fetch() uses its own bundled Mozilla CA list
-      # (144 vendored roots) and ignores /etc/ssl/certs/ca-certificates.crt
-      # where the Aegis MITM CA is appended. Point NODE_EXTRA_CA_CERTS at
-      # the CA file so Node's TLS verify passes when the proxy presents
-      # the MITM cert — without this the bot's MCP fetch__fetch fails at
-      # the TLS handshake (SELF_SIGNED_CERT_IN_CHAIN) BEFORE the request
-      # reaches cap-gate, leaving the operator looking for a non-existent
-      # proxy log line. curl is unaffected because curl reads the system
-      # trust store directly.
-      NODE_EXTRA_CA_CERTS: "/usr/local/share/ca-certificates/aegis-mitm.crt"
-
-      # ─ HTTP_PROXY redirect — every outbound goes via the proxy ─
-      HTTP_PROXY: "http://127.0.0.1:15041"
-      http_proxy: "http://127.0.0.1:15041"
-      HTTPS_PROXY: "http://127.0.0.1:15041"
-      https_proxy: "http://127.0.0.1:15041"
-      # NO_PROXY: bypass the proxy's own intercept for infrastructure
-      # traffic. Must include the core EC2's IP — without it, the
-      # proxy's own CP/OPA/Tier 2 calls loop back through itself and
-      # capability_gate denies (the agent's endpoints_allowed doesn't
-      # cover the platform). Also covers the /16 VPC subnet so any
-      # other infra IP in the same VPC works without re-config.
+      # ─ NO_PROXY for proxy's own outbound (CP, OPA, Tier 2, peers) ─
       NO_PROXY: "localhost,127.0.0.1,${AEGIS_CORE_HOST:-control-plane},172.31.0.0/16,control-plane,opa,spire-agent,semantic-firewall"
       no_proxy: "localhost,127.0.0.1,${AEGIS_CORE_HOST:-control-plane},172.31.0.0/16,control-plane,opa,spire-agent,semantic-firewall"
 
-      # ─ Ledger correlation tag ──────────────────────────────────
-      AEGIS_LEDGER_TENANT: "openclaw_demo"
-      AEGIS_PROXY_MANAGE: "true"
-      AEGIS_PROXY_BINARY: "/usr/local/bin/aegis-proxy"
-
-      # ─ M37 — agent bootstrap contract ──────────────────────────
-      # Points the runner at this agent's bootstrap.yaml. The runner
-      # (pkg/runner/bootstrap.go) renders the declared files
-      # (openclaw.json, AGENTS.md, workspace-state.json) into the
-      # container before spawning the gateway, and runs idempotent
-      # steps (drop BOOTSTRAP.md). Replaces the legacy compose-
-      # entrypoint bash that bit us on fresh-EC2 cold-start (v6
-      # canary outage 2026-05-11 — gateway exited because
-      # config/openclaw.json.spliced wasn't on disk).
-      AEGIS_BOOTSTRAP_CONFIG: "/etc/aegis/bundle/bootstrap.yaml"
-
-      # ─ OpenCLAW runtime knobs (mirrors openclaw/.env) ──────────
-      GEMINI_API_KEY: "${GEMINI_API_KEY:?GEMINI_API_KEY is required — set it in .env}"
-      # OPENCLAW_HOME=/root makes openclaw resolve config to
-      # /root/.openclaw/openclaw.json (it appends `.openclaw/...`
-      # internally; setting HOME=/root/.openclaw caused a double
-      # `.openclaw/.openclaw/openclaw.json` and our config mount
-      # was silently ignored).
-      OPENCLAW_HOME: "/root"
-
-      # ─ pnpm/npm proxy env (first-boot plugin staging) ─────────────
-      # The upstream openclaw image explicitly sets HTTP_PROXY/
-      # HTTPS_PROXY to empty (defensive — it doesn't want bystander
-      # proxy config to redirect its internal calls). That blanks
-      # the env vars `aegis run` would otherwise propagate to the
-      # child, so pnpm tries to dial registry.npmjs.org direct,
-      # gets EPERM from the BPF-LSM, and stalls. Setting the npm-
-      # specific config keys (which the openclaw image doesn't
-      # touch) routes pnpm through aegis-proxy instead. CONNECT
-      # registry.npmjs.org is on the AgentCard — capability_gate
-      # lets it through, kernel allowed_flows gets populated when
-      # the proxy resolves the host.
-      npm_config_https_proxy: "http://127.0.0.1:15041"
-      npm_config_proxy: "http://127.0.0.1:15041"
-      # Force IPv4-first for any process that bypasses npm config
-      # but still respects NODE_OPTIONS (covers stray node/curl
-      # spawns from MCP servers later). Our DNS proxy returns A
-      # records first; this stops Node libuv from preferring AAAA
-      # which our IPv4-only iptables redirect doesn't catch.
-      NODE_OPTIONS: "--dns-result-order=ipv4first"
-      OPENCLAW_WORKSPACE: "/workspace"
-      OPENCLAW_SKIP_UPDATE_CHECK: "1"
-      OPENCLAW_SKIP_CHANNELS: "${OPENCLAW_SKIP_CHANNELS}"
-
     volumes:
-      # Shared UDSs from the running platform. Refer by the local
-      # logical name; the actual external volume (prefixed with the
-      # platform compose project, default `aegis`) is resolved in the
-      # top-level `volumes:` block below.
+      # ─ Aegis platform UDSs (from the core compose project) ─
       - aegis-enforcer-admin:/run/aegis-enforcer
       - aegis-sensor-sock:/run/aegis-sensor
       - spire-agent-socket:/run/spire/sockets:ro
-      # Bundle (AgentCard + 4 rego policies) — `aegis bundle apply`
-      # at boot reads this and registers with control-plane.
+
+      # ─ Docker socket — proxy discovers the bot by docker label ─
+      # Read-only is sufficient: the proxy only inspects containers,
+      # it doesn't start/stop them.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+      # ─ MITM CA shared volume — proxy writes, bot reads ─
+      # The proxy writes /aegis-mitm-ca/aegis-mitm.crt on bootstrap
+      # (AEGIS_MITM_CA_BOOTSTRAP=true). The bot side mounts the same
+      # named volume at /aegis so NODE_EXTRA_CA_CERTS=/aegis/aegis-mitm.crt
+      # resolves.
+      - aegis-mitm-ca:/aegis-mitm-ca
+
+      # ─ Bundle bake target — already in the image but mount over for
+      #   dev-time iteration without rebuilding the proxy image. The
+      #   image-baked copy is the fallback; the bind takes precedence
+      #   if the dir is present on the host.
       - ./bundles/openclaw:/etc/aegis/bundle:ro
-      # OpenCLAW state — auto-generated config + token. Persistent
-      # named volume so the gateway token doesn't rotate every restart.
-      # On first boot the entrypoint above seeds it from
-      # /etc/openclaw/seed.json (our config) by cp; openclaw can then
-      # freely rename() its temp files when persisting changes.
-      - openclaw-state:/root/.openclaw
-      # Seed config — read-only, lives at a sibling path so it isn't
-      # the target of openclaw's atomic rename. Used by entrypoint.
-      #
-      # `openclaw.json.spliced` is generated by `deploy/deploy.sh` at
-      # deploy time: it `jq`-splices `config/AGENTS.md` into
-      # `agents.defaults.systemPromptOverride` so the LLM gets the
-      # Aegis-aware system prompt on every turn (raw `/workspace/AGENTS.md`
-      # only injects during the first-run bootstrap, which has long since
-      # completed for our deploy). Falls back to the un-spliced
-      # `openclaw.json` for local dev where the operator runs compose
-      # directly without deploy.sh.
-      - ./config/openclaw.json.spliced:/etc/openclaw/seed.json:ro
-      # Aegis-aware agent context — kept as a workspace-local doc for
-      # operators / the bot to reference (read tool, /memory, etc.). The
-      # *prompt* injection happens via the spliced systemPromptOverride
-      # above; this mount just makes the file visible inside /workspace.
-      - ./config/AGENTS.md:/etc/openclaw/seed-agents.md:ro
-      # Plugin runtime deps — OpenCLAW does a one-shot npm install of
-      # ~15 packages on first gateway boot (modelcontextprotocol/sdk,
-      # homebridge/ciao, playwright-core, etc). Persisting this dir as
-      # a named volume means the 10-min install happens once per host;
-      # subsequent container recreates / image bumps reuse the volume
-      # contents. Operators can `openclaw plugin install <new>` and
-      # the new packages land here without an image rebuild.
-      - openclaw-plugin-deps:/var/lib/openclaw/plugin-runtime-deps
-      # Workspace — filesystem MCP rooted here. Local to this compose;
-      # persists across container restarts.
-      - openclaw-workspace:/workspace
 
     networks:
       - aegis-full
 
     healthcheck:
-      # Asserts aegis-proxy is in the process tree — catches the
-      # silent regression where the wrong image runs node directly
-      # without `aegis run` (no proxy, no policy gate).
+      # Asserts aegis-proxy is in the process tree. We're PID-host'd
+      # so this scans the host process table; grepping for the
+      # `aegis-proxy` comm name is the canonical signal that the
+      # binary is alive.
       test: ["CMD-SHELL", "ls /proc/*/comm 2>/dev/null | xargs -I{} cat {} | grep -qx aegis-proxy"]
       interval: 10s
       timeout: 3s
       retries: 6
-      start_period: 45s
+      start_period: 30s
+
+  # ── openclaw (the bot — joins the proxy's netns) ────────────────
+  #
+  # Just Node 24 + openclaw upstream + the undici-shim + MITM CA
+  # trust. No iptables, no aegis CLI, no NET_ADMIN. Routes 100 % of
+  # its outbound through the proxy via shared netns localhost.
+  #
+  # `network_mode: service:openclaw-proxy` is the magic — Docker
+  # joins this container into openclaw-proxy's network namespace, so
+  # `127.0.0.1:15041` from here reaches aegis-proxy. Compose forbids
+  # `ports:` on this service for that reason — published ports live
+  # on the proxy.
+  openclaw:
+    image: ${ECR_REGISTRY:-760944857843.dkr.ecr.ap-south-1.amazonaws.com}/openclaw/openclaw-bot:${OPENCLAW_BOT_TAG:-0.2.0}
+    container_name: openclaw
+    labels:
+      # com.aegis.bot is the discovery label the proxy uses to find
+      # us via docker.sock. Must match AEGIS_BOT_CONTAINER on the
+      # proxy.
+      com.aegis.bot: "openclaw"
+      com.aegis.demo: "openclaw"
+      com.aegis.demo.target: "bounty"
+    restart: unless-stopped
+
+    depends_on:
+      openclaw-bundle-applier:
+        condition: service_completed_successfully
+      openclaw-proxy:
+        # Wait for the proxy's iptables + MITM CA + cgroup-enroll to
+        # be live before the bot starts dialling. Without this gate
+        # the bot's first Gemini CONNECT can race the proxy's first-
+        # boot setup and get a transient ECONNREFUSED.
+        condition: service_healthy
+
+    # The bot doesn't write iptables; it doesn't need NET_ADMIN. We
+    # drop ALL caps for defence-in-depth — the only privileged
+    # surface is the proxy.
+    cap_drop:
+      - ALL
+
+    # user 0:0 — upstream openclaw runs filesystem operations under
+    # /root/.openclaw and /workspace; the upstream image expects
+    # root by default. M37 bootstrap (declarative state seeding) also
+    # writes those paths.
+    user: "0:0"
+
+    # ── Shared netns ────────────────────────────────────────────
+    # Joins openclaw-proxy's network namespace. From the bot's POV:
+    #   - localhost = proxy
+    #   - 127.0.0.1:15041 = HTTPS_PROXY listener
+    #   - 127.0.0.1:5353  = DNS proxy
+    #   - 127.0.0.1:18789 = the bot's own WebChat listener (which
+    #     reaches the host via the proxy container's published port)
+    # Compose forbids `ports:` on this service when network_mode is
+    # set to service:X.
+    network_mode: "service:openclaw-proxy"
+
+    # pid: host so node + MCP child processes are visible in the
+    # host PID namespace — required for the kernel-attested
+    # PID→agent attribution path.
+    pid: "host"
+
+    # The bot is plain openclaw — its ENTRYPOINT is whatever upstream
+    # ships. Override the CMD to match what we ran in wrap mode
+    # (gateway with bind-from-config). NODE_OPTIONS=--require
+    # /aegis/undici-shim.js (set in Dockerfile.openclaw-bot) injects
+    # the shim before user code.
+    command: ["node", "/app/openclaw.mjs", "gateway"]
+
+    env_file:
+      - path: /etc/aegis/openclaw.env
+        required: false
+
+    environment:
+      # ─ Tenant / namespace (matches proxy) ─
+      AEGIS_NAMESPACE: "openclaw_demo"
+
+      # ─ Agent identity for kernel attribution ─
+      # Even though the bot doesn't run aegis-proxy, the kernel
+      # attributes ledger rows by cgroup → agent name. Stamping the
+      # name here mirrors the proxy's identity so cross-cgroup audit
+      # rows align.
+      AEGIS_AGENT_NAME: "openclaw"
+
+      # ─ HTTPS_PROXY / NODE_EXTRA_CA_CERTS / NODE_OPTIONS ─
+      # All set in Dockerfile.openclaw-bot ENV. We DON'T re-set them
+      # here so the image is the single source of truth — operators
+      # who pull the image to debug see the proxy wiring in
+      # `docker inspect` even without compose.
+
+      # ─ OpenCLAW runtime knobs (mirrors openclaw/.env) ─
+      GEMINI_API_KEY: "${GEMINI_API_KEY:?GEMINI_API_KEY is required — set it in .env}"
+      OPENCLAW_HOME: "/root"
+      OPENCLAW_WORKSPACE: "/workspace"
+      OPENCLAW_SKIP_UPDATE_CHECK: "1"
+      OPENCLAW_SKIP_CHANNELS: "${OPENCLAW_SKIP_CHANNELS}"
+
+      # ─ M37 — agent bootstrap contract ─
+      # Points the runner at this agent's bootstrap.yaml. NOTE: in
+      # sidecar mode the bot doesn't run `aegis run`, so the runner
+      # isn't there to read this. Kept for forward-compat in case
+      # a future bot image bakes the runner-bootstrap shim in.
+      AEGIS_BOOTSTRAP_CONFIG: "/etc/aegis/bundle/bootstrap.yaml"
+
+    volumes:
+      # ─ MITM CA from the proxy (read-only) ─
+      # The bot's NODE_EXTRA_CA_CERTS=/aegis/aegis-mitm.crt resolves
+      # against this mount. Same named volume the proxy writes to.
+      - aegis-mitm-ca:/aegis:ro
+
+      # ─ Bundle (read-only) ─
+      # The bot reads bootstrap.yaml from here on first run (M37
+      # contract). Same source as the proxy mounts.
+      - ./bundles/openclaw:/etc/aegis/bundle:ro
+
+      # ─ OpenCLAW state — auto-generated config + token ─
+      # Persistent named volume so the gateway token doesn't rotate
+      # every restart.
+      - openclaw-state:/root/.openclaw
+
+      # ─ Seed config (read-only) — entrypoint-time cp into state vol ─
+      # `openclaw.json.spliced` is generated by deploy/deploy.sh —
+      # it `jq`-splices config/AGENTS.md into systemPromptOverride
+      # so every LLM turn carries the Aegis-aware system prompt.
+      - ./config/openclaw.json.spliced:/etc/openclaw/seed.json:ro
+      - ./config/AGENTS.md:/etc/openclaw/seed-agents.md:ro
+
+      # ─ Plugin runtime deps (one-shot npm install per host) ─
+      - openclaw-plugin-deps:/var/lib/openclaw/plugin-runtime-deps
+
+      # ─ Workspace — filesystem MCP rooted here ─
+      - openclaw-workspace:/workspace
+
+    # No `networks:` block — `network_mode: service:openclaw-proxy`
+    # implicitly inherits the proxy's network attachments.
+
+    healthcheck:
+      # Direct probe to the WebChat listener. We're in the proxy's
+      # netns so 127.0.0.1 reaches our own listener.
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:18789/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 60s
 
 # ── Volumes ───────────────────────────────────────────────────────
 # `external: true` volumes are owned by the platform compose project
 # (the canonical name is `aegis`). They MUST already exist; if the
 # platform isn't running, `docker compose up` here fails fast with a
 # clear error — not silently mounting empty dirs.
-#
-# The keys (left side) are LOGICAL names this compose uses; the
-# `name:` field is the ACTUAL external volume name. Compose only
-# allows env-var expansion in values, not keys — that's why the
-# logical name is kept short and the prefix lives on `name:`.
 volumes:
   openclaw-workspace:        # filesystem MCP root, local to this project
   openclaw-state:            # /root/.openclaw — auto-config + token persist
   openclaw-plugin-deps:      # /var/lib/openclaw/plugin-runtime-deps — npm staged once per host
+  aegis-mitm-ca:             # proxy writes /aegis-mitm-ca/aegis-mitm.crt; bot reads at /aegis/aegis-mitm.crt
   aegis-enforcer-admin:
     external: true
     name: ${AEGIS_CORE_PROJECT:-aegis}_aegis-enforcer-admin
@@ -456,8 +447,10 @@ volumes:
 
 # ── Network ───────────────────────────────────────────────────────
 # `aegis-full` is published by the platform compose project. We join
-# it as external so this overlay can reach control-plane, opa,
-# semantic-firewall, etc. by service name.
+# it as external so the proxy can reach control-plane, opa,
+# semantic-firewall, etc. by service name. The bot doesn't join
+# directly — `network_mode: service:openclaw-proxy` inherits the
+# proxy's attachment to this network.
 networks:
   aegis-full:
     external: true
