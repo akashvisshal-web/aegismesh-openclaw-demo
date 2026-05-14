@@ -61,8 +61,8 @@ services:
   # the static `openclaw-bundle-applier` name; deploy.sh's idempotent
   # cleanup `docker rm -f openclaw-bundle-applier-*` handles eviction.
   openclaw-bundle-applier:
-    image: ${ECR_REGISTRY:-760944857843.dkr.ecr.ap-south-1.amazonaws.com}/aegismesh/runner:${AEGIS_TAG:-0.7.43}
-    container_name: openclaw-bundle-applier-${OPENCLAW_BOT_TAG:-0.2.0}
+    image: ${ECR_REGISTRY:-760944857843.dkr.ecr.ap-south-1.amazonaws.com}/aegismesh/runner:${AEGIS_TAG:-0.7.44}
+    container_name: openclaw-bundle-applier-${OPENCLAW_BOT_TAG:-0.2.1}
     restart: "no"  # one-shot
     labels:
       com.aegis.demo: "openclaw"
@@ -139,7 +139,7 @@ services:
   # join the same `aegis-full` network and the proxy container's
   # healthcheck makes its health status visible cluster-wide.
   openclaw:
-    image: ${ECR_REGISTRY:-760944857843.dkr.ecr.ap-south-1.amazonaws.com}/openclaw/openclaw-bot:${OPENCLAW_BOT_TAG:-0.2.0}
+    image: ${ECR_REGISTRY:-760944857843.dkr.ecr.ap-south-1.amazonaws.com}/openclaw/openclaw-bot:${OPENCLAW_BOT_TAG:-0.2.1}
     container_name: openclaw
     labels:
       # com.aegis.bot is the discovery label aegis-proxy uses to find
