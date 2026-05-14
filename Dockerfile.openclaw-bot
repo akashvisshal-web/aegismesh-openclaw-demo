@@ -3,11 +3,15 @@
 # The bot image — Node 24 + openclaw upstream + an undici-shim that
 # forces fetch() to honor HTTPS_PROXY + MITM CA trust.
 #
-# This is the LEAN HALF of the sidecar split. The other half is
-# Dockerfile.openclaw-proxy. In the live deployment they run as two
-# Docker containers in the same network namespace
-# (network_mode: service:openclaw-proxy on the bot side), so all
-# outbound traffic from this container hits the proxy on 127.0.0.1.
+# This is the ONLY image this repo builds. M38 (2026-05-14) collapsed
+# the bot/proxy sidecar pair down to a single bot image: the proxy
+# half (aegis-proxy + dnsproxy + iptables) now lives in the platform
+# stack as the per-node `aegis-proxy` service deployed via
+# `aegis platform up --profile node`. In the live deployment the bot
+# runs in the platform proxy's network namespace
+# (network_mode: service:aegis-proxy in docker-compose.aegis.yml), so
+# all outbound traffic from this container hits the proxy on
+# 127.0.0.1.
 #
 # What this image carries:
 #   1. OpenCLAW upstream runtime (Node 24 + openclaw + MCP servers
@@ -15,21 +19,20 @@
 #   2. /aegis/undici-shim.js — Node fetch global-dispatcher patch.
 #      Node 24's built-in fetch ignores HTTPS_PROXY; the shim flips
 #      a ProxyAgent into setGlobalDispatcher at every Node start.
-#   3. MITM CA wiring (NODE_EXTRA_CA_CERTS) — the proxy sidecar
+#   3. MITM CA wiring (NODE_EXTRA_CA_CERTS) — the platform proxy
 #      writes /aegis/aegis-mitm.crt into a shared volume at boot.
 #   4. HTTPS_PROXY / HTTP_PROXY / NO_PROXY envs — non-fetch HTTP
 #      clients in npm, pnpm, curl, python honor these.
 #
-# What this image DOES NOT carry (compared to the old wrap-mode
-# Dockerfile.openclaw):
+# What this image DOES NOT carry:
 #   - No aegis CLI, no aegis-proxy, no secretsctl.
 #   - No iptables / iproute2 — bot doesn't write firewall rules.
 #   - No NET_ADMIN cap (set in compose).
 #   - No `aegis run` ENTRYPOINT — bot runs upstream openclaw directly.
 #
 # The `com.aegis.bot=openclaw` label is the discovery handle the
-# proxy sidecar uses (via docker.sock) to find this container and
-# enroll its cgroup with the enforcer.
+# platform's aegis-proxy uses (via docker.sock) to find this
+# container and enroll its cgroup with the enforcer.
 
 ARG OPENCLAW_UPSTREAM_IMAGE=ghcr.io/openclaw/openclaw:latest
 
@@ -50,9 +53,9 @@ LABEL com.aegis.bot=openclaw \
 USER root
 
 # Provision the directory where the MITM CA file lands at runtime.
-# The proxy sidecar writes /aegis/aegis-mitm.crt into a shared
-# volume at boot (named volume `aegis-mitm-ca` mounted on both
-# containers).
+# The platform's aegis-proxy writes /aegis/aegis-mitm.crt into a
+# shared volume at boot (volume `aegis-mitm-ca`, owned by the
+# platform compose project and externally-mounted into this bot).
 RUN mkdir -p /aegis
 
 # Copy the undici proxy shim. It runs at every Node startup (via the
@@ -73,8 +76,8 @@ COPY aegis/undici-shim.js /aegis/undici-shim.js
 ENV NODE_OPTIONS="--require /aegis/undici-shim.js --dns-result-order=ipv4first"
 
 # Trust the Aegis MITM CA for Node fetch's TLS handshakes to upstream
-# APIs. The file is mounted in by the proxy sidecar at runtime via
-# the shared `aegis-mitm-ca` volume.
+# APIs. The file is mounted in by the platform's aegis-proxy at
+# runtime via the shared `aegis-mitm-ca` volume.
 #
 # Why: Node 24's built-in fetch (undici under the hood) uses its own
 # vendored Mozilla CA list and ignores /etc/ssl/certs. Without
@@ -83,10 +86,10 @@ ENV NODE_OPTIONS="--require /aegis/undici-shim.js --dns-result-order=ipv4first"
 # leaving operators chasing a missing proxy log line.
 ENV NODE_EXTRA_CA_CERTS=/aegis/aegis-mitm.crt
 
-# Route HTTP/HTTPS clients through the proxy sidecar via shared
-# netns localhost. Most Node libs (axios, http.Agent, undici without
-# the shim) and curl/python/pnpm honor these envs by default. The
-# shim above handles Node fetch.
+# Route HTTP/HTTPS clients through the platform aegis-proxy via
+# shared netns localhost. Most Node libs (axios, http.Agent, undici
+# without the shim) and curl/python/pnpm honor these envs by default.
+# The shim above handles Node fetch.
 ENV HTTPS_PROXY=http://127.0.0.1:15041 \
     https_proxy=http://127.0.0.1:15041 \
     HTTP_PROXY=http://127.0.0.1:15041 \

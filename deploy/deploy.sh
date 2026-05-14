@@ -61,10 +61,12 @@ load_env
 # GEMINI_API_KEY is no longer required on the operator's Mac — it's
 # read from /etc/aegis/openclaw.env on the EC2 by docker compose at
 # `up` time. Keeping the name as a documented env on the EC2.
-# arch/all-four sidecar split: OPENCLAW_AEGIS_TAG is replaced by
-# the two-image-tag pair (bot + proxy). See .env.example for the
-# rationale.
-require_env AWS_REGION AWS_ACCOUNT AEGIS_TAG OPENCLAW_BOT_TAG OPENCLAW_PROXY_TAG \
+# M38 (2026-05-14) — the proxy half collapsed into the platform stack
+# (aegis-proxy service deployed via `aegis platform up --profile node`),
+# so OPENCLAW_PROXY_TAG is no longer required. AEGIS_TAG remains in
+# play because the openclaw-bundle-applier one-shot still derives
+# from the aegismesh/runner image.
+require_env AWS_REGION AWS_ACCOUNT AEGIS_TAG OPENCLAW_BOT_TAG \
             EC2_HOST EC2_SSH_USER EC2_SSH_KEY \
             OPENCLAW_REPO OPENCLAW_BRANCH OPENCLAW_CLONE_URL
 derive_ecr_registry
@@ -93,40 +95,34 @@ ok "CP URL: ${CP_URL_REMOTE}"
 # ── 1. Pre-flight ────────────────────────────────────────────────
 say "1/7  pre-flight"
 
-# 1a-pre. Disk-space gate. The bot+proxy pulls together are ~3-4 GB
-# and the node accumulates one per deploy; on a 29 GB root volume the
-# disk fills after ~6 deploys, and we'd rather refuse here than
-# discover later that spire-server's sqlite hit ENOSPC during
-# agent SVID rotation (spire-agent then crashes + every cached
-# SVID becomes a ticking timer until it expires).
+# 1a-pre. Disk-space gate. The bot pull is ~1-2 GB and the node
+# accumulates one per deploy; on a 29 GB root volume the disk fills
+# after several deploys, and we'd rather refuse here than discover
+# later that spire-server's sqlite hit ENOSPC during agent SVID
+# rotation (spire-agent then crashes + every cached SVID becomes a
+# ticking timer until it expires).
 disk_free_gb=$(ec2_run "df -BG / | awk 'NR==2 {gsub(/G/,\"\",\$4); print \$4+0}'")
-if (( disk_free_gb < 8 )); then
-    bad "Only ${disk_free_gb} GB free on / at ${EC2_HOST} — need at least 8 GB.
-    The combined bot+proxy pull is ~3-4 GB and the deploy will fail or
-    silently fill the disk. Recommended: ssh ${EC2_HOST} and run
+if (( disk_free_gb < 6 )); then
+    bad "Only ${disk_free_gb} GB free on / at ${EC2_HOST} — need at least 6 GB.
+    The bot pull is ~1-2 GB and the deploy will fail or silently fill
+    the disk. Recommended: ssh ${EC2_HOST} and run
         docker image prune -a --filter 'until=24h'
     to reclaim stale builds, then re-run this script."
 fi
 ok "disk: ${disk_free_gb} GB free on /"
 
-# 1a. Both sidecar-split images exist in ECR. The bot + proxy version
-# independently — verify both.
-bot_image="${ECR_REGISTRY}/openclaw/openclaw-bot:${OPENCLAW_BOT_TAG}"
-proxy_image="${ECR_REGISTRY}/openclaw/openclaw-proxy:${OPENCLAW_PROXY_TAG}"
-for pair in "openclaw/openclaw-bot|${OPENCLAW_BOT_TAG}" "openclaw/openclaw-proxy|${OPENCLAW_PROXY_TAG}"; do
-    repo="${pair%%|*}"
-    tag="${pair##*|}"
-    if ! aws ecr describe-images \
-            --region "$AWS_REGION" \
-            --repository-name "${repo}" \
-            --image-ids "imageTag=${tag}" \
-            --query 'imageDetails[0].imageDigest' \
-            --output text >/dev/null 2>&1; then
-        bad "${repo}:${tag} not found in ECR.
+# 1a. The bot image exists in ECR. M38 dropped the proxy image — the
+# platform's aegis-proxy service is owned by `aegis platform up`.
+if ! aws ecr describe-images \
+        --region "$AWS_REGION" \
+        --repository-name "openclaw/openclaw-bot" \
+        --image-ids "imageTag=${OPENCLAW_BOT_TAG}" \
+        --query 'imageDetails[0].imageDigest' \
+        --output text >/dev/null 2>&1; then
+    bad "openclaw/openclaw-bot:${OPENCLAW_BOT_TAG} not found in ECR.
     Run ./scripts/build-and-push-openclaw.sh before deploying."
-    fi
-    ok "${repo}:${tag} present in ECR"
-done
+fi
+ok "openclaw/openclaw-bot:${OPENCLAW_BOT_TAG} present in ECR"
 
 # 1b. Platform compose project is up + healthy on EC2.
 platform_status=$(ec2_run "
@@ -257,7 +253,6 @@ ec2_run "
         echo '  GEMINI_API_KEY=...' >&2
         echo '  AEGIS_TAG=...' >&2
         echo '  OPENCLAW_BOT_TAG=...' >&2
-        echo '  OPENCLAW_PROXY_TAG=...' >&2
         echo 'Recommended: sudo install -m 0640 -o root -g ubuntu /dev/stdin ${HOST_ENV_FILE} <<EOF' >&2
         exit 1
     fi
@@ -284,10 +279,11 @@ if (( RESEED )); then
     ec2_run "
         cd '${REMOTE_DIR}'
         if docker ps --format '{{.Names}}' | grep -q '^openclaw\$'; then
-            set -a; source ${HOST_ENV_FILE}; source ${NODE_ENV_FILE} 2>/dev/null || true; set +a
+            env_args=''
+            [ -r ${HOST_ENV_FILE} ] && env_args=\"\${env_args} --env-file ${HOST_ENV_FILE}\"
+            [ -r ${NODE_ENV_FILE} ] && env_args=\"\${env_args} --env-file ${NODE_ENV_FILE}\"
             AEGIS_CORE_PROJECT=${PLATFORM_PROJECT} \
-            docker compose -f docker-compose.aegis.yml -p openclaw \
-                --env-file ${HOST_ENV_FILE} --env-file ${NODE_ENV_FILE} \
+            docker compose \${env_args} -f docker-compose.aegis.yml -p openclaw \
                 down openclaw 2>&1 | tail -3
         fi
         sudo docker volume rm openclaw_openclaw-state 2>/dev/null || true
@@ -297,18 +293,38 @@ fi
 
 # ── 4. Bring up openclaw ─────────────────────────────────────────
 say "4/7  docker compose up -d openclaw"
+# M38.3 — bundle-applier container_name is version-suffixed
+# (openclaw-bundle-applier-${OPENCLAW_BOT_TAG}) so consecutive deploys
+# don't collide on the static name. Cleanup is idempotent: any prior
+# tag's leftover one-shot container is removed before compose-up so
+# the new tag's applier can claim its container_name without `Conflict.
+# The container is already exited (one-shot), so `docker rm -f` is
+# safe — never targets a running container.
+say "    cleanup: remove stale openclaw-bundle-applier-* containers (idempotent)"
+ec2_run "
+    docker ps -a --format '{{.Names}}' \
+        | grep '^openclaw-bundle-applier-' \
+        | xargs -r docker rm -f >/dev/null 2>&1 || true
+"
+ok "stale bundle-applier containers cleared"
+
 # Secrets come from /etc/aegis/openclaw.env (operator-dropped, mode
-# 0640 root:ubuntu). Compose reads it via `set -a; source ...` so
-# every key in the file becomes an env var visible to the substitution
-# pass that resolves ${GEMINI_API_KEY} etc. inside the compose YAML.
+# 0640 root:ubuntu). Compose reads it via `--env-file` so every key
+# in the file becomes available to the YAML substitution pass that
+# resolves ${GEMINI_API_KEY} etc.
+#
+# M38 — pass each env file as `--env-file` but only when it exists.
+# `docker compose --env-file <missing>` hard-errors, so we build the
+# flag list dynamically on the EC2 side. Combined-mode dev hosts
+# typically lack /etc/aegis/node.env; node-mode hosts have both.
 ec2_run "
     cd ${REMOTE_DIR}
-    set -a
-    [ -f ${HOST_ENV_FILE} ] && source ${HOST_ENV_FILE}
-    [ -f ${NODE_ENV_FILE} ] && source ${NODE_ENV_FILE}
-    set +a
+    env_args=''
+    [ -r ${HOST_ENV_FILE} ] && env_args=\"\${env_args} --env-file ${HOST_ENV_FILE}\"
+    [ -r ${NODE_ENV_FILE} ] && env_args=\"\${env_args} --env-file ${NODE_ENV_FILE}\"
     AEGIS_CORE_PROJECT=${PLATFORM_PROJECT} \
-    docker compose -f docker-compose.aegis.yml -p openclaw up -d openclaw
+    docker compose \${env_args} \
+        -f docker-compose.aegis.yml -p openclaw up -d openclaw
 "
 ok "openclaw container started"
 
