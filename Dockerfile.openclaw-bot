@@ -25,10 +25,23 @@
 #      clients in npm, pnpm, curl, python honor these.
 #
 # What this image DOES NOT carry:
-#   - No aegis CLI, no aegis-proxy, no secretsctl.
+#   - No aegis-proxy, no secretsctl.
 #   - No iptables / iproute2 — bot doesn't write firewall rules.
 #   - No NET_ADMIN cap (set in compose).
-#   - No `aegis run` ENTRYPOINT — bot runs upstream openclaw directly.
+#
+# Wave 3 (2026-05-16) — added `aegis` CLI binary (copied from the
+# aegismesh/runner image) so the bot can be launched via
+# `aegis run --agent-id openclaw -- node …`. The runner wrapper:
+#   1. pre-creates the cgroup so kernel enforcer enrollment doesn't
+#      race the bot's first L7 egress (the M39 cold-start chain);
+#   2. writes /var/run/aegis/agents/openclaw.json so the platform
+#      proxy's registry-file DiscoveryProvider (systemd mode) can
+#      enroll the agent without docker.sock;
+#   3. execs the child + cleans up on exit.
+# In docker mode (default compose), the platform proxy still uses the
+# docker.sock provider; in systemd mode (ops/systemd/) the registry-
+# file provider takes over. The wrapper is a no-op if neither
+# enrollment mechanism is wired — safe in dev / wrap sandboxes.
 #
 # The `com.aegis.bot=openclaw` label is the discovery handle the
 # platform's aegis-proxy uses (via docker.sock) to find this
@@ -42,7 +55,22 @@
 # is the only deterministic option. Bump this knob when you upgrade upstream.
 ARG OPENCLAW_UPSTREAM_IMAGE=ghcr.io/openclaw/openclaw@sha256:1af3f457a2d5a1d210f4d95634fa5da6e23f9c0ac7b52ef4bc38e2ecf09704fd
 
+# Wave 3 (2026-05-16) — pull the aegis CLI binary out of the runner
+# image. Same registry / tag scheme as docker-compose.aegis.yml's
+# openclaw-bundle-applier (which already uses the runner image for
+# `aegis bundle apply`). Bumping AEGIS_TAG bumps the wrapper.
+ARG AEGIS_RUNNER_IMAGE=760944857843.dkr.ecr.ap-south-1.amazonaws.com/aegismesh/runner:0.7.44
+
+FROM ${AEGIS_RUNNER_IMAGE} AS aegis-runner-stage
+
 FROM ${OPENCLAW_UPSTREAM_IMAGE}
+
+# Wave 3 — copy the aegis CLI binary into the bot image. This is the
+# only file we need from the runner image; we don't want the rest of
+# the runner's ENTRYPOINT/CMD or its file tree shadowing ours. The
+# binary is statically linked (CGO_ENABLED=0) so it works against the
+# upstream openclaw image's libc.
+COPY --from=aegis-runner-stage /usr/local/bin/aegis /usr/local/bin/aegis
 
 # Aegis sidecar topology marker. Proxy discovers us by this label
 # (via docker API filter `label=com.aegis.bot=openclaw`). Without it
@@ -147,7 +175,28 @@ ENV HTTPS_PROXY=http://127.0.0.10:15041 \
 ENV npm_config_https_proxy=http://127.0.0.10:15041 \
     npm_config_proxy=http://127.0.0.10:15041
 
-# Inherit ENTRYPOINT / CMD from the upstream openclaw image. The bot
-# runs `node /app/openclaw.mjs gateway` (or whatever the upstream
-# tag defines as its CMD); we just inject the shim via NODE_OPTIONS
-# and rely on the shared netns to push traffic through the proxy.
+# Wave 3 (2026-05-16) — ENTRYPOINT is now `aegis run`, which wraps
+# the upstream openclaw gateway. This is the dual-mode contract:
+#
+#   - Docker mode (default): the platform proxy discovers the bot via
+#     docker.sock label `com.aegis.bot=openclaw`. `aegis run` is
+#     redundant here for discovery, but it still pre-creates the
+#     cgroup so the M39 cold-start enrollment race doesn't fire.
+#   - Systemd mode (ops/systemd/openclaw-bot.service): the bot runs
+#     bare-metal, no docker. `aegis run` writes
+#     /var/run/aegis/agents/openclaw.json which the platform proxy's
+#     registry-file DiscoveryProvider reads.
+#
+# The `--` separator passes everything after it verbatim to the child.
+# We keep `gateway` as the upstream CMD (openclaw.mjs's first
+# positional arg). The compose-level `entrypoint:` override in
+# docker-compose.aegis.yml still wraps this in a small shell that
+# does the openclaw.json seeding before exec'ing — that's a Docker-
+# mode concern (volume initialization) and lives in compose, not here.
+#
+# Compose-level `entrypoint:` in docker-compose.aegis.yml takes
+# precedence; this Dockerfile ENTRYPOINT is what fires in systemd
+# mode (where there's no compose layer) and what bare `docker run
+# openclaw/openclaw-bot` produces.
+ENTRYPOINT ["/usr/local/bin/aegis", "run", "--agent-id", "openclaw", "--", "node", "/app/openclaw.mjs"]
+CMD ["gateway"]
