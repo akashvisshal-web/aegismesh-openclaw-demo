@@ -125,10 +125,18 @@ ENV NODE_EXTRA_CA_CERTS=/aegis/aegis-mitm.crt
 # shared netns localhost. Most Node libs (axios, http.Agent, undici
 # without the shim) and curl/python/pnpm honor these envs by default.
 # The shim above handles Node fetch.
-ENV HTTPS_PROXY=http://127.0.0.1:15041 \
-    https_proxy=http://127.0.0.1:15041 \
-    HTTP_PROXY=http://127.0.0.1:15041 \
-    http_proxy=http://127.0.0.1:15041 \
+#
+# M38 Proposal #1 — bot-specific loopback IP. aegis-proxy listens on
+# 0.0.0.0:15041 so all 127.0.0.0/8 addresses collapse onto the same
+# listener, but LocalAddr().IP on the accepted socket preserves the
+# dialled IP. The proxy uses that to identify which bot opened the
+# connection in shared-netns mode (SO_PEERCRED returns peerPID=0 on
+# AF_INET TCP loopback). 127.0.0.10 is openclaw's reserved slot —
+# matches `proxy_addr` in bundles/openclaw/aegis-agent.yaml.
+ENV HTTPS_PROXY=http://127.0.0.10:15041 \
+    https_proxy=http://127.0.0.10:15041 \
+    HTTP_PROXY=http://127.0.0.10:15041 \
+    http_proxy=http://127.0.0.10:15041 \
     NO_PROXY=localhost,127.0.0.1 \
     no_proxy=localhost,127.0.0.1
 
@@ -136,8 +144,8 @@ ENV HTTPS_PROXY=http://127.0.0.1:15041 \
 # blanks HTTP_PROXY/HTTPS_PROXY in its child env, so the npm-specific
 # config keys (which it doesn't touch) are the reliable path for
 # CONNECT registry.npmjs.org to flow through aegis-proxy.
-ENV npm_config_https_proxy=http://127.0.0.1:15041 \
-    npm_config_proxy=http://127.0.0.1:15041
+ENV npm_config_https_proxy=http://127.0.0.10:15041 \
+    npm_config_proxy=http://127.0.0.10:15041
 
 # Inherit ENTRYPOINT / CMD from the upstream openclaw image. The bot
 # runs `node /app/openclaw.mjs gateway` (or whatever the upstream

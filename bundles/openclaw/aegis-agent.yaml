@@ -44,6 +44,16 @@ tags:
 
 spiffe_id: "spiffe://aegis.local/openclaw/assistant"
 
+# M38 Proposal #1 — per-bot loopback IP for cap-gate attribution in
+# shared-netns wrap mode. The bot points HTTPS_PROXY at this address
+# (e.g. http://127.0.0.10:15041); aegis-proxy listens on 0.0.0.0:15041
+# so the dial succeeds, and the accepted socket's LocalAddr().IP
+# (127.0.0.10) lets the proxy identify which bot opened the connection
+# even when SO_PEERCRED returns peerPID=0 on TCP loopback. Each bot on
+# the node must pick a distinct 127.0.0.0/8 address; .10 is the first
+# tenant slot, reserve .11+ for future co-tenants.
+proxy_addr: 127.0.0.10
+
 # SPIRE attestation: docker:label selector matches the wrapping
 # container, so the in-container aegis-proxy (uid 1337) gets the
 # OpenCLAW SVID via its container's compose service label. unix:path

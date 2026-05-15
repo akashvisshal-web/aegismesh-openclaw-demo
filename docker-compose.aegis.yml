@@ -242,10 +242,16 @@ services:
       # these, but we re-state them at compose level so `docker inspect`
       # surfaces them inline (operators debugging without the image
       # see the proxy wiring up-front).
-      HTTPS_PROXY: "http://127.0.0.1:15041"
-      https_proxy: "http://127.0.0.1:15041"
-      HTTP_PROXY: "http://127.0.0.1:15041"
-      http_proxy: "http://127.0.0.1:15041"
+      #
+      # M38 Proposal #1 — 127.0.0.10 is openclaw's reserved bot-specific
+      # loopback IP. aegis-proxy listens on 0.0.0.0:15041 and uses the
+      # accepted socket's LocalAddr().IP to identify which bot opened the
+      # connection (SO_PEERCRED returns peerPID=0 on AF_INET TCP loopback
+      # in shared netns). Matches `proxy_addr` in the openclaw bundle.
+      HTTPS_PROXY: "http://127.0.0.10:15041"
+      https_proxy: "http://127.0.0.10:15041"
+      HTTP_PROXY: "http://127.0.0.10:15041"
+      http_proxy: "http://127.0.0.10:15041"
       NO_PROXY: "localhost,127.0.0.1"
       no_proxy: "localhost,127.0.0.1"
 
