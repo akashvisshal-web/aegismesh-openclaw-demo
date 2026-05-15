@@ -12,7 +12,22 @@ repo. AegisMesh runs once per node; openclaw joins as another agent.
 The platform-vs-tenant contract is documented in
 [`aegis-mesh/docs/TENANT-CONTRACT.md`](https://github.com/akashvisshal-web/aegis-mesh/blob/main/docs/TENANT-CONTRACT.md).
 
-## Deploy (one-click on a fresh node)
+## Deployment modes
+
+OpenCLAW × AegisMesh ships **two** equivalent deployment surfaces. Both yield the same kernel +
+proxy enforcement guarantees; they differ only in *how* the bot is launched and *how* the platform
+proxy discovers it.
+
+| Mode    | Bot launch                 | Discovery                                     | When to use                                       |
+|---------|----------------------------|-----------------------------------------------|---------------------------------------------------|
+| Docker  | `docker compose up`        | docker.sock label `com.aegis.bot=openclaw`    | Default — laptops, EC2, anywhere with Docker      |
+| Systemd | `systemctl start openclaw-bot` | `/var/run/aegis/agents/openclaw.json` written by `aegis run` | Bare-metal Linux, container-free policy, hardened distros |
+
+Both modes wrap the bot via `aegis run`, which pre-creates the cgroup and (in systemd mode) writes
+the registry entry that the platform's `aegis-proxy` reads via its registry-file
+DiscoveryProvider. See [`ops/systemd/README.md`](ops/systemd/README.md) for systemd-mode setup.
+
+## Docker mode (default)
 
 Prerequisite: a node already has AegisMesh up via `aegis platform up --profile node` (see
 [aegis-cloud](https://github.com/akashvisshal-web/aegis-mesh/tree/main/scripts) for fresh
@@ -29,11 +44,35 @@ aegis tenant lint docker-compose.aegis.yml
 aegis bundle apply --tenant openclaw bundles/openclaw/aegis-agent.yaml
 
 # 3. Bring up the bot. The platform's per-node aegis-proxy must already
-#    be healthy; the bot joins its netns via network_mode: container:aegis-aegis-proxy-1.
-docker compose -f docker-compose.aegis.yml up -d
+#    be healthy; the bot joins its netns via network_mode: service:aegis-proxy.
+#    The compose must run in the same project as the platform (default name `aegis`):
+COMPOSE_PROJECT_NAME=aegis docker compose \
+  -f $(aegis platform compose-file) \
+  -f docker-compose.aegis.yml \
+  up -d openclaw-bundle-applier openclaw
+
+# Quick local smoke
+./scripts/smoke-docker.sh
 ```
 
 WebChat lands on `http://${NODE_HOST}:18789` (the platform proxy publishes the bot's listener).
+
+## Systemd mode (bare-host)
+
+For operators who cannot run Docker on their nodes. See
+[`ops/systemd/README.md`](ops/systemd/README.md) for full step-by-step setup. The summary:
+
+```bash
+# Pre-flight (one-time per node)
+sudo ./scripts/smoke-systemd.sh setup     # prints the manual steps
+sudo cp ops/systemd/aegis-proxy.service   /etc/systemd/system/
+sudo cp ops/systemd/openclaw-bot.service  /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now spire-agent aegis-proxy openclaw-bot
+
+# Verify
+./scripts/smoke-systemd.sh verify
+```
 
 ## What's gated
 
