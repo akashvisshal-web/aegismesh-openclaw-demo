@@ -1,0 +1,118 @@
+# ops/systemd/openclaw-bot.service
+# =====================================================================
+# Systemd unit for operators running openclaw without Docker. The
+# corresponding aegis-proxy and spire-agent run as sibling units (see
+# aegis-proxy.service in this directory; spire-agent comes from the
+# aegis CLI package).
+#
+# Install:
+#   sudo cp ops/systemd/openclaw-bot.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now openclaw-bot
+#
+# Deps:
+#   * /usr/local/bin/aegis        — from aegis-cli install
+#   * /usr/bin/node               — Node 24+ (system or nvm)
+#   * /opt/openclaw/openclaw.mjs  — extracted from the bot image or
+#                                    cloned from upstream
+#   * /etc/aegis/aegis-mitm.crt   — written by aegis-proxy on start
+#   * /opt/aegis-shim/undici-shim.js — copied from
+#                                    /Users/akashshaw/apps/openclaw/aegis/
+#                                    or rsync'd from the image build
+#   * /opt/openclaw/AGENTS.md     — symlink to /workspace/AGENTS.md or
+#                                    copied from config/AGENTS.md
+#
+# See ops/systemd/README.md for full bare-host bootstrap instructions.
+
+[Unit]
+Description=OpenCLAW Aegis-instrumented bot
+Documentation=https://github.com/openclaw/openclaw https://github.com/akashvisshal-web/aegis-mesh
+After=network.target aegis-proxy.service
+Wants=aegis-proxy.service
+# Bot is downstream of the proxy in netns terms — if the proxy stops,
+# the bot's traffic has nowhere to go. systemd doesn't track netns
+# parent/child, so the proxy unit MUST be up before this one starts.
+Requires=aegis-proxy.service
+
+[Service]
+Type=exec
+
+# ── Identity ────────────────────────────────────────────────
+Environment=AEGIS_AGENT_ID=openclaw
+Environment=AEGIS_AGENT_NAME=openclaw
+Environment=AEGIS_NAMESPACE=openclaw_demo
+
+# ── Proxy wiring (same loopback IP as docker mode) ──────────
+Environment=HTTPS_PROXY=http://127.0.0.10:15041
+Environment=https_proxy=http://127.0.0.10:15041
+Environment=HTTP_PROXY=http://127.0.0.10:15041
+Environment=http_proxy=http://127.0.0.10:15041
+Environment=NO_PROXY=localhost,127.0.0.1
+Environment=no_proxy=localhost,127.0.0.1
+
+# ── Node fetch trust + shim ─────────────────────────────────
+Environment=NODE_EXTRA_CA_CERTS=/etc/aegis/aegis-mitm.crt
+Environment=NODE_OPTIONS=--require /opt/aegis-shim/undici-shim.js --dns-result-order=ipv4first
+
+# ── OpenCLAW runtime ────────────────────────────────────────
+# GEMINI_API_KEY is read from /etc/openclaw/openclaw.env (EnvironmentFile
+# below) so we don't bake secrets into the unit file. Operator drops
+# their .env at /etc/openclaw/openclaw.env with mode 0600.
+EnvironmentFile=-/etc/openclaw/openclaw.env
+Environment=OPENCLAW_LLM_MODEL=google/gemini-2.5-pro
+Environment=OPENCLAW_HOME=/var/lib/openclaw
+Environment=OPENCLAW_WORKSPACE=/var/lib/openclaw/workspace
+Environment=OPENCLAW_SKIP_UPDATE_CHECK=1
+
+# ── M37 bootstrap ──────────────────────────────────────────
+Environment=AEGIS_BOOTSTRAP_CONFIG=/etc/aegis/bundle/bootstrap.yaml
+
+# ── Discovery mode (systemd-mode operators) ─────────────────
+# Informational: the platform proxy (aegis-proxy.service) reads
+# AEGIS_DISCOVERY_MODE=aegis-run from its own env to pick the
+# registry-file provider. `aegis run` below writes the registry file
+# the provider reads.
+Environment=AEGIS_DISCOVERY_MODE=aegis-run
+
+# ── Launch ──────────────────────────────────────────────────
+# `aegis run` pre-creates the bot's cgroup, writes
+# /var/run/aegis/agents/openclaw.json (consumed by aegis-proxy's
+# registry-file DiscoveryProvider), execs node, and unlinks the
+# registry entry on exit.
+ExecStart=/usr/local/bin/aegis run --agent-id openclaw -- /usr/bin/node /opt/openclaw/openclaw.mjs gateway
+
+# ── Lifecycle ───────────────────────────────────────────────
+Restart=on-failure
+RestartSec=10
+# openclaw's gateway takes 5-15s on a warm node, up to 60s on cold-
+# start when it npm-installs MCP plugin deps. Give it ample slack.
+TimeoutStartSec=120
+TimeoutStopSec=30
+
+# ── User / workdir ──────────────────────────────────────────
+# Operator creates the `openclaw` system user during install (see
+# ops/systemd/README.md). The bot runs unprivileged — all kernel-
+# level enforcement happens against the cgroup the kernel records
+# at exec() time, regardless of UID.
+User=openclaw
+Group=openclaw
+WorkingDirectory=/var/lib/openclaw
+
+# ── Hardening ───────────────────────────────────────────────
+# These are defence-in-depth on top of Aegis's kernel + proxy gates.
+# The bot doesn't need write access to most of the system; lock it
+# down. `aegis run` itself reads/writes /var/run/aegis (registry)
+# and /sys/fs/cgroup (cgroup setup) — both allowed via paths below.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/openclaw /var/run/aegis /var/log/openclaw
+
+# Restrict syscall families — bot is a Node process + a Go wrapper.
+# We don't strip down to seccomp filters here because aegis run +
+# Node need a wide syscall surface; ProtectSystem + NoNewPrivileges
+# carry most of the weight.
+
+[Install]
+WantedBy=multi-user.target

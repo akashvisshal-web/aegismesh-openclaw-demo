@@ -1,0 +1,95 @@
+# ops/systemd/aegis-proxy.service
+# =====================================================================
+# Systemd unit for aegis-proxy on a bare-metal node (no Docker). The
+# proxy is the per-node L7 capability gate + DNS proxy + MITM CA
+# distributor. Every bot on this node routes through it.
+#
+# In docker mode the proxy runs as a compose service (see aegis-mesh
+# cmd/aegis/embed/platform.yml). In systemd mode the operator
+# installs this unit instead, plus one openclaw-bot.service (and
+# additional <bot>.service units for any other tenants).
+#
+# Install:
+#   sudo cp ops/systemd/aegis-proxy.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now aegis-proxy
+#
+# Operator pre-reqs:
+#   * /usr/local/bin/aegis-proxy         — from aegis-cli install
+#   * /etc/aegis/node.env                — operator-written env file
+#                                          (control-plane URL, trust
+#                                          domain, tenant_id, …)
+#   * spire-agent.service                — running, attesting to the
+#                                          core node's spire-server
+#   * /var/run/aegis/                    — created by aegis-proxy
+#                                          (registry path for bots)
+
+[Unit]
+Description=Aegis Multi-Tenant Proxy
+Documentation=https://github.com/akashvisshal-web/aegis-mesh
+After=network.target spire-agent.service
+# spire-agent must be up so the proxy can fetch its SPIFFE SVID for
+# mTLS to the control plane. Without this, the proxy starts but
+# noderoutes never registers.
+Requires=spire-agent.service
+
+[Service]
+Type=exec
+
+# Operator-tunable env (control-plane URL, trust domain, tenant_id,
+# AEGIS_CORE_HOST, AEGIS_BOT_LISTENER_PORT, …). The leading `-` is
+# systemd shorthand for "ignore-if-missing"; the proxy has sensible
+# defaults for combined-mode dev hosts.
+EnvironmentFile=-/etc/aegis/node.env
+
+# ── Discovery mode for systemd-mode operators ───────────────
+# When the proxy doesn't have docker.sock it can't enumerate bot
+# containers by label. Instead it watches /var/run/aegis/agents/
+# (the registry-file DiscoveryProvider added in Wave 3 Subagent G).
+# `aegis run` (which wraps every bot via its own systemd unit)
+# writes here on start and unlinks on exit.
+Environment=AEGIS_DISCOVERY_MODE=aegis-run
+Environment=AEGIS_RUN_REGISTRY_DIR=/var/run/aegis/agents
+
+ExecStart=/usr/local/bin/aegis-proxy
+
+# ── Lifecycle ───────────────────────────────────────────────
+Restart=on-failure
+RestartSec=5
+# Proxy startup is fast (<5s) but the SPIRE SVID handshake + CP
+# noderoute registration can take 10-30s on cold start.
+TimeoutStartSec=60
+
+# ── Capabilities ────────────────────────────────────────────
+# CAP_NET_ADMIN — required for iptables REDIRECT setup. The proxy
+# writes nat rules to intercept the bot's egress on 80/443/53.
+# CapabilityBoundingSet pins the cap surface to exactly this one;
+# kernel rejects acquisition of any other.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+
+# ── Hardening ───────────────────────────────────────────────
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# The proxy needs write access to:
+#   /var/run/aegis  — for the registry directory + UDS socket
+#   /var/log/aegis  — for proxy logs (REQUEST/RESPONSE/PROXY rows
+#                     until the CP audit sink picks them up)
+ReadWritePaths=/var/run/aegis /var/log/aegis
+# /etc/aegis/aegis-mitm.crt — proxy regenerates this on first boot
+# (per-node CA) and bots read it. ReadOnlyPaths is implicit via
+# ProtectSystem=strict; the proxy writes via a tempfile + rename
+# inside ReadWritePaths and then atomic-moves to /etc/aegis/.
+ReadWritePaths=/etc/aegis
+
+# The proxy listens on:
+#   - 0.0.0.0:15041 — HTTPS_PROXY (CONNECT + plain HTTP)
+#   - 0.0.0.0:5353  — DNS proxy (used by bots in shared netns)
+#   - 0.0.0.0:18789 — bot WebChat listener (per AEGIS_BOT_LISTENER_PORT)
+# Binding to <1024 requires CAP_NET_BIND_SERVICE; we don't bind <1024
+# so the cap isn't requested.
+
+[Install]
+WantedBy=multi-user.target
