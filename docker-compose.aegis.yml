@@ -149,6 +149,13 @@ services:
       com.aegis.bot: "openclaw"
       com.aegis.demo: "openclaw"
       com.aegis.demo.target: "bounty"
+      # Wave 3 Fix 4 — netns-of marker. The platform's
+      # aegis-netns-watcher subscribes to docker /events (filtered by
+      # com.aegis.netns-target=true on the proxy) and cascade-recreates
+      # every container labelled com.aegis.netns-of=aegis-proxy when
+      # the proxy dies. Without this label the bot's netns survives
+      # but points at a dead namespace inode — silent egress drop.
+      com.aegis.netns-of: "aegis-proxy"
     restart: unless-stopped
 
     depends_on:
@@ -195,17 +202,27 @@ services:
     #   - 127.0.0.1:18789 = the bot's own WebChat listener (which
     #     reaches the host via the proxy container's published port)
     # Compose forbids `ports:` on this service when network_mode is
-    # set to container:X.
+    # set to service:X.
     #
-    # M38 — uses `container:` form (not `service:`) because the
-    # aegis-proxy service lives in a separate compose project
-    # (`aegis`, project name configurable via AEGIS_CORE_PROJECT).
-    # The container_name is fixed at `aegis-aegis-proxy-1` by the
-    # platform compose (see cmd/aegis/embed/platform.yml); we don't
-    # template ${AEGIS_CORE_PROJECT} into the suffix because the
-    # platform pins the name explicitly rather than letting compose
-    # auto-name it.
-    network_mode: "container:aegis-aegis-proxy-1"
+    # Wave 3 (2026-05-16) — switched from `container:aegis-aegis-proxy-1`
+    # to `service:aegis-proxy`. This is the compose v2 primary fix for
+    # the orphan-netns bug (aegis-mesh commit 49873ab): when the proxy
+    # is recreated, compose cascades the recreate to every dependent
+    # that uses `service:` form. The aegis-netns-watcher daemon
+    # (platform-side) is the belt-and-braces safety net for paths that
+    # bypass compose's cascade (docker restart, OOM, manual stop).
+    #
+    # CONSTRAINT — for `service:` to resolve cross-project, this
+    # compose MUST be merged into the platform compose project at
+    # runtime via `-f` flags or `COMPOSE_PROJECT_NAME=aegis` env. The
+    # deploy.sh wrapper handles this; standalone `docker compose -f
+    # docker-compose.aegis.yml up` requires either:
+    #   (a) `COMPOSE_PROJECT_NAME=${AEGIS_CORE_PROJECT:-aegis} docker
+    #        compose -f $(aegis platform compose-file) -f
+    #        docker-compose.aegis.yml up -d openclaw`, or
+    #   (b) reverting to `container:` form (legacy, fragile to proxy
+    #       recreate — discouraged outside dev sandboxes).
+    network_mode: "service:aegis-proxy"
 
     # pid: host so node + MCP child processes are visible in the
     # host PID namespace — required for the kernel-attested
@@ -214,12 +231,21 @@ services:
 
     # Entrypoint: on cold-start, seed openclaw.json from the image-
     # baked /etc/openclaw/seed.json into the persistent state volume,
-    # then exec the gateway. Idempotent — only seeds when the state
-    # volume's openclaw.json doesn't already exist.
+    # then exec the gateway THROUGH `aegis run`. Idempotent — only
+    # seeds when the state volume's openclaw.json doesn't already
+    # exist.
     #
     # The seed is built into the image by Dockerfile.openclaw-bot
     # (jq-splice of config/openclaw.json + config/AGENTS.md). Config
     # changes are app changes — bump the image to roll them out.
+    #
+    # Wave 3 (2026-05-16) — `aegis run` is the new wrapper. It
+    # pre-creates the cgroup so the platform proxy can enroll the
+    # agent (closes the M39 cold-start race) and registers the
+    # bot in /var/run/aegis/agents/openclaw.json for the registry-
+    # file DiscoveryProvider (used by systemd mode; harmless in
+    # docker mode where docker.sock discovery is authoritative).
+    # The volume mount /var/run/aegis below is the bridge.
     entrypoint:
       - /bin/sh
       - -c
@@ -230,7 +256,7 @@ services:
           echo "[entrypoint] seeding /root/.openclaw/openclaw.json from /etc/openclaw/seed.json"
           cp /etc/openclaw/seed.json /root/.openclaw/openclaw.json
         fi
-        exec node /app/openclaw.mjs gateway
+        exec /usr/local/bin/aegis run --agent-id openclaw -- node /app/openclaw.mjs gateway
 
     env_file:
       - path: /etc/aegis/openclaw.env
@@ -284,6 +310,18 @@ services:
       # a future bot image bakes the runner-bootstrap shim in.
       AEGIS_BOOTSTRAP_CONFIG: "/etc/aegis/bundle/bootstrap.yaml"
 
+      # ─ Wave 3 — discovery mode marker (informational) ─
+      # The platform's aegis-proxy uses AEGIS_DISCOVERY_MODE=docker
+      # (set in its own compose service block) to pick the docker.sock
+      # discovery provider. This bot is launched by docker compose, so
+      # the platform proxy MUST be configured with mode=docker for the
+      # cgroup→agent enrollment to fire. The systemd-mode operator
+      # (see ops/systemd/) uses mode=aegis-run instead — the bot is
+      # then wrapped by `aegis run` which writes
+      # /var/run/aegis/agents/openclaw.json for the registry-file
+      # provider. This marker documents the bot side of the contract.
+      AEGIS_DISCOVERY_MODE: "docker"
+
     volumes:
       # ─ MITM CA from the platform proxy (read-only) ─
       # The bot's NODE_EXTRA_CA_CERTS=/aegis/aegis-mitm.crt resolves
@@ -306,6 +344,15 @@ services:
 
       # ─ Workspace — filesystem MCP rooted here ─
       - openclaw-workspace:/workspace
+
+      # ─ Wave 3 — aegis-run registry bridge ─
+      # `aegis run` writes /var/run/aegis/agents/<agent-id>.json on
+      # start and unlinks it on exit. The platform proxy's registry-
+      # file DiscoveryProvider reads from the same path. The named
+      # volume is shared between the proxy and every bot on the node
+      # (platform compose declares it as external-or-driver).
+      # Read-write so `aegis run` can create + delete its file.
+      - aegis-run-registry:/var/run/aegis
 
     # No `networks:` block — `network_mode: service:aegis-proxy`
     # implicitly inherits the proxy's network attachments.
@@ -343,6 +390,16 @@ volumes:
   aegis-mitm-ca:
     external: true
     name: ${AEGIS_CORE_PROJECT:-aegis}_aegis-mitm-ca
+
+  # Wave 3 — shared with the platform aegis-proxy. The proxy's
+  # registry-file DiscoveryProvider reads from /var/run/aegis/agents/
+  # to find bots launched by `aegis run`. The platform compose owns
+  # this volume (declared by `aegis platform up`), so we attach as
+  # external — empty-mount on missing platform is a fast-fail (same
+  # contract as aegis-mitm-ca above).
+  aegis-run-registry:
+    external: true
+    name: ${AEGIS_CORE_PROJECT:-aegis}_aegis-run-registry
 
 # ── Network ───────────────────────────────────────────────────────
 # `aegis-full` is published by the platform compose project. The
