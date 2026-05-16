@@ -224,6 +224,16 @@ services:
     #       recreate — discouraged outside dev sandboxes).
     network_mode: "service:aegis-proxy"
 
+    # Bot DNS queries route to aegis-proxy's dnsproxy at 127.0.0.1:53.
+    # We're in the proxy's netns (shared via `network_mode: service:
+    # aegis-proxy`), so 127.0.0.1 is the proxy's loopback. ndots:0 stops
+    # libc/Node from appending search-domain suffixes that would punch
+    # through dnsproxy's per-tenant allowlist as bogus queries.
+    dns:
+      - "127.0.0.1"
+    dns_opt:
+      - "ndots:0"
+
     # pid: host so node + MCP child processes are visible in the
     # host PID namespace — required for the kernel-attested
     # PID→agent attribution path.
