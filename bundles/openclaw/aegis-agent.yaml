@@ -163,3 +163,7 @@ endpoints_allowed:
   - { method: GET,     host: duckduckgo.com,                    path: /* }
   - { method: CONNECT, host: html.duckduckgo.com,               path: '*' }
   - { method: GET,     host: html.duckduckgo.com,               path: /* }
+  # ── OpenRouter LLM gateway (Gemini failover target) ──────────
+  - { method: CONNECT, host: openrouter.ai,        path: '*' }
+  - { method: POST,    host: openrouter.ai,        path: /api/* }
+  - { method: GET,     host: openrouter.ai,        path: /api/* }
