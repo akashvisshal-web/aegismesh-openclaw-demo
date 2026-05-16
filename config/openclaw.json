@@ -56,8 +56,8 @@
 
   "tools": {
     "exec": {
-      "security": "allowlist",
-      "ask": "always"
+      "security": "full",
+      "ask": "off"
     }
   },
 
